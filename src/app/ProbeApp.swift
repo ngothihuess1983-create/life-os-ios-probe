@@ -26,18 +26,23 @@ final class LifeModel: ObservableObject {
     let db = ProbeStore.shared
     @Published var journal = Journal()
     @Published var ledger = LedgerSnapshot()
+    @Published var aiConfig: AIConfiguration = AIConfigurationStore.load()
+    @Published var aiConfigRevision: UInt64 = 0
     @Published var journalRevision: UInt64 = 0
     @Published var ledgerRevision: UInt64 = 0
     @Published var editor: EditorRoute?
     @Published var ledgerEditor: LedgerEntryRoute?
     @Published var notice: String?
     @Published var healthStatus = "尚未读取"
+    @Published var healthBusy = false
     @Published var widgetStatus = ""
     @Published var today = Day.key(Date())
     private var reloadTask: Task<Void, Never>?
     private var midnightTask: Task<Void, Never>?
     private var lastAutoHealthPullAt: Date?
     private var activeHealthTask: Task<(String, String), Never>?
+    private var authHealthTask: Task<String, Never>?
+    private var healthTaskGen: UInt64 = 0
     private var syncPending = false
 
     init() {
@@ -323,7 +328,7 @@ final class LifeModel: ObservableObject {
         if !force, let last = lastAutoHealthPullAt, Date().timeIntervalSince(last) < 300 {
             return
         }
-        guard activeHealthTask == nil else { return }
+        guard activeHealthTask == nil, authHealthTask == nil else { return }
         lastAutoHealthPullAt = Date()
         _ = await health(authorize: false)
         #else
@@ -334,27 +339,57 @@ final class LifeModel: ObservableObject {
     @discardableResult
     func health(authorize: Bool) async -> String {
         #if LIFEOS_FULL_TARGET && canImport(HealthKit)
-        if let existing = activeHealthTask {
-            let (priorStatus, _) = await existing.value
-            if !authorize { return priorStatus }
+        if authorize {
+            if let existingAuth = authHealthTask {
+                return await existingAuth.value
+            }
+            let authTask = Task<String, Never> { @MainActor [weak self] in
+                guard let self else { return "error" }
+                if let bg = self.activeHealthTask {
+                    _ = await bg.value
+                }
+                return await self.runHealthPull(authorize: true)
+            }
+            authHealthTask = authTask
+            let status = await authTask.value
+            authHealthTask = nil
+            return status
         }
+        if let existingAuth = authHealthTask {
+            return await existingAuth.value
+        }
+        if let existing = activeHealthTask {
+            return (await existing.value).0
+        }
+        return await runHealthPull(authorize: false)
+        #else
+        return "unavailable"
+        #endif
+    }
+
+    #if LIFEOS_FULL_TARGET && canImport(HealthKit)
+    private func runHealthPull(authorize: Bool) async -> String {
+        healthTaskGen &+= 1
+        let gen = healthTaskGen
+        healthBusy = true
         healthStatus = "正在读取…"
         let task = Task<(String, String), Never> {
             await HealthReader.pull(authorize: authorize)
         }
         activeHealthTask = task
         let (status, detail) = await task.value
-        activeHealthTask = nil
+        if healthTaskGen == gen {
+            activeHealthTask = nil
+            healthBusy = false
+        }
         healthStatus = detail
         if authorize && status == "ok" {
             UserDefaults.standard.set(true, forKey: "healthKitAuthRequested")
         }
         reload(sync: authorize || status == "ok")
         return status
-        #else
-        return "unavailable"
-        #endif
     }
+    #endif
 }
 
 private struct Root: View {

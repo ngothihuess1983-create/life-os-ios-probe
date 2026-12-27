@@ -195,6 +195,8 @@ final class WeatherService: ObservableObject {
     private let bridge = WeatherLocationBridge()
     private var authContinuation: CheckedContinuation<CLAuthorizationStatus, Never>?
     private var locationContinuation: CheckedContinuation<(Double, Double), Error>?
+    private var activeAuthGen: UInt64?
+    private var activeLocationGen: UInt64?
     private var authTimeoutTask: Task<Void, Never>?
     private var locationTimeoutTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
@@ -206,31 +208,40 @@ final class WeatherService: ObservableObject {
     private init() {
         bridge.onAuthChange = { [weak self] status in
             Task { @MainActor in
-                guard let self, status != .notDetermined else { return }
+                guard let self, status != .notDetermined,
+                      let gen = self.activeAuthGen, gen == self.refreshGen,
+                      let pending = self.authContinuation else { return }
+                self.activeAuthGen = nil
                 self.authTimeoutTask?.cancel()
                 self.authTimeoutTask = nil
-                self.authContinuation?.resume(returning: status)
                 self.authContinuation = nil
+                pending.resume(returning: status)
             }
         }
         bridge.onLocation = { [weak self] lat, lon in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self,
+                      let gen = self.activeLocationGen, gen == self.refreshGen,
+                      let pending = self.locationContinuation else { return }
+                self.activeLocationGen = nil
                 self.locationTimeoutTask?.cancel()
                 self.locationTimeoutTask = nil
-                self.locationContinuation?.resume(returning: (lat, lon))
                 self.locationContinuation = nil
+                pending.resume(returning: (lat, lon))
             }
         }
         bridge.onFailure = { [weak self] message in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self,
+                      let gen = self.activeLocationGen, gen == self.refreshGen,
+                      let pending = self.locationContinuation else { return }
+                self.activeLocationGen = nil
                 self.locationTimeoutTask?.cancel()
                 self.locationTimeoutTask = nil
-                self.locationContinuation?.resume(throwing: NSError(
+                self.locationContinuation = nil
+                pending.resume(throwing: NSError(
                     domain: "LifeOSWeather", code: 3, userInfo: [NSLocalizedDescriptionKey: message]
                 ))
-                self.locationContinuation = nil
             }
         }
         manager.delegate = bridge
@@ -312,6 +323,9 @@ final class WeatherService: ObservableObject {
     }
 
     private func cancelPendingLocationWaits() {
+        manager.stopUpdatingLocation()
+        activeAuthGen = nil
+        activeLocationGen = nil
         authTimeoutTask?.cancel()
         authTimeoutTask = nil
         if let pending = authContinuation {
@@ -394,10 +408,12 @@ final class WeatherService: ObservableObject {
                 if let prev = authContinuation {
                     prev.resume(returning: manager.authorizationStatus)
                 }
+                activeAuthGen = gen
                 authContinuation = continuation
                 authTimeoutTask = Task { @MainActor [weak self] in
                     do { try await Task.sleep(for: .seconds(15)) } catch { return }
                     guard !Task.isCancelled, let self, self.refreshGen == gen, let pending = self.authContinuation else { return }
+                    self.activeAuthGen = nil
                     self.authContinuation = nil
                     pending.resume(returning: self.manager.authorizationStatus)
                 }
@@ -416,10 +432,13 @@ final class WeatherService: ObservableObject {
             if let prev = locationContinuation {
                 prev.resume(throwing: CancellationError())
             }
+            activeLocationGen = gen
             locationContinuation = continuation
             locationTimeoutTask = Task { @MainActor [weak self] in
                 do { try await Task.sleep(for: .seconds(12)) } catch { return }
                 guard !Task.isCancelled, let self, self.refreshGen == gen, let pending = self.locationContinuation else { return }
+                self.manager.stopUpdatingLocation()
+                self.activeLocationGen = nil
                 self.locationContinuation = nil
                 pending.resume(throwing: NSError(domain: "LifeOSWeather", code: 2, userInfo: [
                     NSLocalizedDescriptionKey: "系统定位超时，可在天气胶囊里直接搜索并选择城市。"

@@ -993,12 +993,13 @@ test('B1 AI validates before saving, clears old host keys and sessions, limits n
     const view = read('src/app/Views/AIAssistantView.swift');
     checkMutations(view, code => {
         assert.match(code, /try AILedgerEngine\.resolveCompletionsURL\(from: trimmedURL\)/);
-        assert.match(code, /try validatedDraft\(\)\s*AIConfigurationStore\.save\(updated\)[^}]*AIKeychainStore\.clearKey/);
+        assert.match(code, /try validatedDraft\(\)[\s\S]*?try AIKeychainStore\.clearKey\(for: preset, baseURL: updated\.baseURL\)[\s\S]*?try AIKeychainStore\.saveKey\(cleanKey, for: preset, baseURL: updated\.baseURL\)[\s\S]*?guard AIConfigurationStore\.save\(updated\) else/);
         assert.match(code, /\.onChange\(of: baseURL\)[^}]*newHost != oldHost, !apiKey\.isEmpty \{\s*apiKey = ""/);
-        assert.match(code, /var endpointSessionKey: String \{[^}]*config\.preset\.rawValue[^}]*config\.baseURL/);
+        assert.match(code, /var endpointSessionKey: String \{[^}]*canonicalEndpointKey\(for: config\.preset, baseURL: config\.baseURL\)[^}]*config\.preset\.rawValue[^}]*config\.baseURL/);
         assert.match(code, /\.onChange\(of: endpointSessionKey\)[\s\S]*?sendGen &\+= 1\s*sending = false\s*if !messages\.isEmpty \{\s*messages\.removeAll\(\)/);
         assert.match(code, /guard sendGen == gen else \{ return \}\s*messages\.append\(reply\.assistantMessage\)/);
     }, [['try AILedgerEngine.resolveCompletionsURL(from: trimmedURL)', 'trimmedURL'],
+        ['guard AIConfigurationStore.save(updated) else', 'if false'],
         ['newHost != oldHost', 'newHost == oldHost'], ['apiKey = ""\n', 'apiKey = "old"\n'],
         ['config.preset.rawValue','config.modelName'], ['.onChange(of: endpointSessionKey)', '.onChange(of: sending)'],
         ['guard sendGen == gen', 'guard true']]);

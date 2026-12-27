@@ -22,6 +22,7 @@ struct ImportBackupView: View {
     @State private var showBackupImporter = false
     @State private var pendingBackupData: Data?
     @State private var pendingBackupName: String?
+    @State private var pendingBackupBaseline: LedgerSnapshot?
     @State private var backupInspection: BackupInspectionReport?
     @State private var backupRestoreResult: BackupRestoreResult?
     @State private var backupMessage: String?
@@ -29,9 +30,14 @@ struct ImportBackupView: View {
     @State private var backupBusy = false
     @State private var backupRequestGen: UInt64 = 0
     @State private var confirmRestore = false
+    @State private var showAllPreviewRows = false
 
     private var activeCNYAccounts: [LedgerAccount] {
         model.ledger.accounts.filter { !$0.archived && $0.currency == .CNY }
+    }
+
+    private var hasValidSelectedAccount: Bool {
+        activeCNYAccounts.contains { $0.id == selectedAccountId }
     }
 
     private var accountNameById: [String: String] {
@@ -153,6 +159,7 @@ struct ImportBackupView: View {
         backupRestoreResult = nil
         pendingBackupData = nil
         pendingBackupName = nil
+        pendingBackupBaseline = nil
         backupInspection = nil
         backupBusy = true
         let snapshot = model.ledger
@@ -173,6 +180,7 @@ struct ImportBackupView: View {
                 guard backupRequestGen == gen else { return }
                 pendingBackupData = data
                 pendingBackupName = fileName
+                pendingBackupBaseline = snapshot
                 backupInspection = report
             } catch {
                 guard backupRequestGen == gen else { return }
@@ -182,20 +190,28 @@ struct ImportBackupView: View {
     }
 
     private func performRestore() {
-        guard let data = pendingBackupData else { return }
+        guard let data = pendingBackupData, let baseline = pendingBackupBaseline else { return }
         backupBusy = true
         backupError = nil
         Task {
             defer { backupBusy = false }
             do {
                 let res = try await Task.detached(priority: .userInitiated) {
-                    try LedgerBackupService.restore(data: data, into: ProbeStore.shared)
+                    try LedgerBackupService.restore(data: data, into: ProbeStore.shared, expectedSnapshot: baseline)
                 }.value
                 backupRestoreResult = res
                 pendingBackupData = nil
                 pendingBackupName = nil
+                pendingBackupBaseline = nil
                 backupInspection = nil
                 model.reload(sync: true)
+            } catch JournalError.stale {
+                pendingBackupData = nil
+                pendingBackupName = nil
+                pendingBackupBaseline = nil
+                backupInspection = nil
+                backupError = "预演后本地账本已有新的同步或修改，为防覆盖最新记录已终止恢复，请重新点击备份文件校验。"
+                model.reload()
             } catch {
                 backupError = error.localizedDescription
             }
@@ -219,8 +235,17 @@ struct ImportBackupView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             loadBackups()
-            if selectedAccountId.isEmpty, let first = activeCNYAccounts.first {
+            if !hasValidSelectedAccount, let first = activeCNYAccounts.first {
                 selectedAccountId = first.id
+            }
+        }
+        .onChange(of: activeCNYAccounts.map(\.id)) { _, validIds in
+            if validIds.isEmpty {
+                selectedAccountId = ""
+                csvPreview = nil
+                lastCSVData = nil
+            } else if !validIds.contains(selectedAccountId) {
+                selectedAccountId = validIds[0]
             }
         }
         .onChange(of: selectedAccountId) { oldValue, newValue in
@@ -314,7 +339,7 @@ struct ImportBackupView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
-                .disabled(csvBusy)
+                .disabled(csvBusy || !hasValidSelectedAccount)
             }
 
             if let err = csvError {
@@ -351,7 +376,8 @@ struct ImportBackupView: View {
                     .font(.caption.weight(.bold).monospacedDigit())
 
                     let accNames = accountNameById
-                    ForEach(preview.readyRows.prefix(5)) { row in
+                    let displayedRows = showAllPreviewRows ? preview.readyRows : Array(preview.readyRows.prefix(5))
+                    ForEach(displayedRows) { row in
                         let srcName = accNames[row.accountId] ?? row.accountId
                         let dstName = row.targetAccountId.flatMap { accNames[$0] ?? $0 }
                         let accountRoute = dstName.map { "\(srcName) → \($0)" } ?? srcName
@@ -371,6 +397,14 @@ struct ImportBackupView: View {
                         }
                     }
 
+                    if preview.readyRows.count > 5 {
+                        Button(showAllPreviewRows ? "收起明细（仅看前 5 笔）" : "核对全部 \(preview.readyRows.count) 笔的入账账户") {
+                            showAllPreviewRows.toggle()
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(PaperPalette.blueInk(scheme))
+                    }
+
                     if !preview.warnings.isEmpty {
                         Text(preview.warnings.prefix(2).joined(separator: "\n"))
                             .font(.caption2)
@@ -381,9 +415,11 @@ struct ImportBackupView: View {
                         Button("取消") {
                             csvPreview = nil
                             lastCSVData = nil
+                            showAllPreviewRows = false
                         }
                         .buttonStyle(.bordered)
                         .buttonBorderShape(.capsule)
+                        .disabled(csvBusy)
                         Button("确认导入 \(preview.readyRows.count) 笔") { commitCSVPreview() }
                             .buttonStyle(.borderedProminent)
                             .buttonBorderShape(.capsule)

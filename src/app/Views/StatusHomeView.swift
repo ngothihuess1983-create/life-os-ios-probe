@@ -262,13 +262,14 @@ struct StatusHomeView: View {
             Button {
                 Task { _ = await model.health(authorize: true) }
             } label: {
-                Label("连接 Apple 健康", systemImage: "checkmark.shield")
+                Label(model.healthBusy ? "正在同步健康数据…" : "连接 Apple 健康", systemImage: "checkmark.shield")
                     .font(.subheadline.weight(.bold))
                     .frame(maxWidth: .infinity)
                     .frame(height: 40)
             }
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.capsule)
+            .disabled(model.healthBusy)
         }
         .padding(14)
         .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -286,11 +287,12 @@ struct StatusHomeView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
             Spacer()
-            Button("重新授权/读取") {
+            Button(model.healthBusy ? "同步中…" : "重新授权/读取") {
                 Task { _ = await model.health(authorize: true) }
             }
             .font(.caption.weight(.bold))
             .foregroundStyle(PaperPalette.accent(scheme))
+            .disabled(model.healthBusy)
             .layoutPriority(1)
         }
         .padding(.horizontal, 14)

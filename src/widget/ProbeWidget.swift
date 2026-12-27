@@ -51,7 +51,7 @@ struct ProbeTimelineProvider: TimelineProvider {
             return payload["business_date"]?.stringValue == day
         }.count
         let smoke = extra > 0 ? (current?.todaySmokeCount ?? 0) + extra : current?.todaySmokeCount
-        return ProbeEntry(date: date, hidden: snapshot?.hidden ?? false,
+        return ProbeEntry(date: date, hidden: snapshot?.hidden ?? true,
                           available: resolution.isAvailable, staleSnapshot: isStale,
                           smoke: smoke, spend: current?.todaySpendCents, sleep: current?.sleepMinutes)
     }

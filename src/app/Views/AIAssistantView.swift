@@ -5,7 +5,6 @@ struct AIAssistantView: View {
     @EnvironmentObject private var model: LifeModel
     @Environment(\.colorScheme) private var scheme
 
-    @State private var config: AIConfiguration = AIConfigurationStore.load()
     @State private var messages: [AIChatMessage] = []
     @State private var inputText = ""
     @State private var sending = false
@@ -14,8 +13,15 @@ struct AIAssistantView: View {
     @State private var sessionNotice: String?
     @State private var showProviderSheet = false
 
+    private var config: AIConfiguration { model.aiConfig }
+
     private var endpointSessionKey: String {
-        "\(config.preset.rawValue)|\(config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+        AILedgerEngine.canonicalEndpointKey(for: config.preset, baseURL: config.baseURL)
+            ?? "\(config.preset.rawValue)|\(config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines))"
+    }
+
+    private var isTrustedLocal: Bool {
+        AILedgerEngine.isTrustedLocalEndpoint(preset: config.preset, baseURL: config.baseURL)
     }
 
     private let quickPrompts: [String] = [
@@ -26,12 +32,23 @@ struct AIAssistantView: View {
     ]
 
     private var hasKeyConfigured: Bool {
-        !config.preset.requiresAPIKey || AIKeychainStore.hasKey(for: config.preset)
+        _ = model.aiConfigRevision
+        return !config.preset.requiresAPIKey || AIKeychainStore.hasKey(for: config.preset, baseURL: config.baseURL)
     }
 
     private func sendPrompt(_ raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !sending else { return }
+        let activeConfig = model.aiConfig
+        guard AILedgerEngine.canonicalEndpointKey(for: activeConfig.preset, baseURL: activeConfig.baseURL) != nil else {
+            errorMessage = AILedgerError.missingBaseURL.localizedDescription
+            return
+        }
+        let boundKey = AIKeychainStore.loadKey(for: activeConfig.preset, baseURL: activeConfig.baseURL)
+        if activeConfig.preset.requiresAPIKey && boundKey.isEmpty {
+            errorMessage = AILedgerError.missingAPIKey(activeConfig.preset.displayName).localizedDescription
+            return
+        }
         errorMessage = nil
         sessionNotice = nil
         let priorHistory = messages
@@ -42,7 +59,6 @@ struct AIAssistantView: View {
         sendGen &+= 1
         let gen = sendGen
 
-        let activeConfig = config
         Task {
             defer {
                 if sendGen == gen { sending = false }
@@ -52,6 +68,7 @@ struct AIAssistantView: View {
                     userText: trimmed,
                     history: priorHistory,
                     config: activeConfig,
+                    apiKeyOverride: boundKey,
                     repository: ProbeStore.shared,
                     today: Date()
                 )
@@ -188,7 +205,7 @@ struct AIAssistantView: View {
             }
         }
         .sheet(isPresented: $showProviderSheet) {
-            AIProviderSettingsSheet(config: $config).privacyCurtain()
+            AIProviderSettingsSheet(initialConfig: model.aiConfig).privacyCurtain()
         }
     }
 
@@ -227,9 +244,9 @@ struct AIAssistantView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("账本工具查询与自然语言记账")
                         .font(.subheadline.weight(.bold))
-                    Text(config.preset == .localHub
-                         ? "当前使用本地局域网 Hub；所有记账写入前必须由你点击确认。"
-                         : "云端模型会接收活跃账户名与所查询的汇总/匹配账单明细（不含密钥）；切换服务商会自动清空会话，写入前必须由你确认。")
+                    Text(isTrustedLocal
+                         ? "当前连接到本地可信局域网 Hub（完整可见账本备注）；所有记账写入前必须由你点击确认。"
+                         : "云端或非本地接口仅接收活跃账户名与查询命中明细（默认省略私人备注且不含密钥）；切换服务商或接口路径会自动清空会话，写入前必须由你确认。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -376,11 +393,12 @@ struct AIAssistantView: View {
 }
 
 private struct AIProviderSettingsSheet: View {
-    @Binding var config: AIConfiguration
+    @EnvironmentObject private var model: LifeModel
     @Environment(\.dismiss) private var dismiss
     @State private var preset: AIProviderPreset
     @State private var baseURL: String
     @State private var loadedKeyHost: String?
+    @State private var loadedEndpointKey: String?
     @State private var modelName: String
     @State private var apiKey: String
     @State private var keyClearedForHostChange = false
@@ -393,14 +411,13 @@ private struct AIProviderSettingsSheet: View {
         return URL(string: trimmed)?.host?.lowercased()
     }
 
-    init(config: Binding<AIConfiguration>) {
-        _config = config
-        let current = config.wrappedValue
-        _preset = State(initialValue: current.preset)
-        _baseURL = State(initialValue: current.baseURL)
-        _loadedKeyHost = State(initialValue: Self.normalizedHost(of: current.baseURL))
-        _modelName = State(initialValue: current.modelName)
-        _apiKey = State(initialValue: AIKeychainStore.loadKey(for: current.preset))
+    init(initialConfig: AIConfiguration) {
+        _preset = State(initialValue: initialConfig.preset)
+        _baseURL = State(initialValue: initialConfig.baseURL)
+        _loadedKeyHost = State(initialValue: Self.normalizedHost(of: initialConfig.baseURL))
+        _loadedEndpointKey = State(initialValue: AILedgerEngine.canonicalEndpointKey(for: initialConfig.preset, baseURL: initialConfig.baseURL))
+        _modelName = State(initialValue: initialConfig.modelName)
+        _apiKey = State(initialValue: AIKeychainStore.loadKey(for: initialConfig.preset, baseURL: initialConfig.baseURL))
     }
 
     private func selectPreset(_ next: AIProviderPreset) {
@@ -408,8 +425,9 @@ private struct AIProviderSettingsSheet: View {
         let loaded = AIConfigurationStore.load(for: next)
         baseURL = loaded.baseURL
         loadedKeyHost = Self.normalizedHost(of: loaded.baseURL)
+        loadedEndpointKey = AILedgerEngine.canonicalEndpointKey(for: next, baseURL: loaded.baseURL)
         modelName = loaded.modelName
-        apiKey = AIKeychainStore.loadKey(for: next)
+        apiKey = AIKeychainStore.loadKey(for: next, baseURL: loaded.baseURL)
         keyClearedForHostChange = false
         saveError = nil
         testStatus = nil
@@ -434,7 +452,7 @@ private struct AIProviderSettingsSheet: View {
                 preset: preset,
                 baseURL: trimmedURL,
                 modelName: trimmedModel,
-                temperature: config.temperature
+                temperature: model.aiConfig.temperature
             ),
             trimmedKey
         )
@@ -444,13 +462,16 @@ private struct AIProviderSettingsSheet: View {
         saveError = nil
         do {
             let (updated, cleanKey) = try validatedDraft()
-            AIConfigurationStore.save(updated)
             if cleanKey.isEmpty {
-                AIKeychainStore.clearKey(for: preset)
+                try AIKeychainStore.clearKey(for: preset, baseURL: updated.baseURL)
             } else {
-                AIKeychainStore.saveKey(cleanKey, for: preset)
+                try AIKeychainStore.saveKey(cleanKey, for: preset, baseURL: updated.baseURL)
             }
-            config = updated
+            guard AIConfigurationStore.save(updated) else {
+                throw AILedgerError.missingBaseURL
+            }
+            model.aiConfig = updated
+            model.aiConfigRevision &+= 1
             dismiss()
         } catch {
             saveError = error.localizedDescription
@@ -500,10 +521,18 @@ private struct AIProviderSettingsSheet: View {
                         .onChange(of: baseURL) { _, updatedURL in
                             saveError = nil
                             let newHost = Self.normalizedHost(of: updatedURL)
+                            let newEndpointKey = AILedgerEngine.canonicalEndpointKey(for: preset, baseURL: updatedURL)
                             if let oldHost = loadedKeyHost, let newHost, newHost != oldHost, !apiKey.isEmpty {
                                 apiKey = ""
                                 loadedKeyHost = newHost
+                                loadedEndpointKey = newEndpointKey
                                 keyClearedForHostChange = true
+                            } else if let oldEndpoint = loadedEndpointKey, let newEndpointKey, newEndpointKey != oldEndpoint {
+                                let existingForEndpoint = AIKeychainStore.loadKey(for: preset, baseURL: updatedURL)
+                                apiKey = existingForEndpoint
+                                loadedKeyHost = newHost
+                                loadedEndpointKey = newEndpointKey
+                                keyClearedForHostChange = existingForEndpoint.isEmpty
                             }
                         }
                     TextField("模型名称", text: $modelName)

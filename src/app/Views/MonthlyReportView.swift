@@ -24,6 +24,12 @@ struct DestinationBucket: Identifiable {
     var id: String { key }
 }
 
+private enum TrendDayValue: Equatable {
+    case none
+    case amount(Int64)
+    case overflow
+}
+
 /// Cungen 0.8.6.2-grade Monthly Report: 「支出去向」 (categories + merchants drill-down), honest elapsed-day accounting,
 /// gap-breaking trend scrub, and isolated transfers/repayments strictly excluded from income/expense totals.
 struct MonthlyReportView: View {
@@ -157,16 +163,16 @@ struct MonthlyReportView: View {
         }
     }
 
-    private var trendValues: [Int64?] {
+    private var trendValues: [TrendDayValue] {
         let grouped = Dictionary(grouping: LedgerEngine.spending(model.ledger.entries), by: \.businessDate)
         return trendDays.map { key in
-            guard let items = grouped[key], !items.isEmpty else { return nil }
+            guard let items = grouped[key], !items.isEmpty else { return .none }
             var sum: Int64 = 0
             for e in items {
-                guard let next = LedgerFormat.safeAdd(sum, e.baseCents) else { return nil }
+                guard let next = LedgerFormat.safeAdd(sum, e.baseCents) else { return .overflow }
                 sum = next
             }
-            return sum
+            return .amount(sum)
         }
     }
 
@@ -333,13 +339,25 @@ struct MonthlyReportView: View {
             }
 
             if let idx = activeIdx {
+                let dayVal = vals[idx]
                 HStack {
                     Text(days[idx])
                         .font(.caption.weight(.bold).monospacedDigit())
                     Spacer()
-                    Text(vals[idx].map { LedgerFormat.money($0) } ?? "当日无支出记录")
-                        .font(.caption.weight(.bold).monospacedDigit())
-                        .foregroundStyle(vals[idx] != nil ? PaperPalette.accent(scheme) : .secondary)
+                    switch dayVal {
+                    case .amount(let cents):
+                        Text(LedgerFormat.money(cents))
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(PaperPalette.accent(scheme))
+                    case .overflow:
+                        Text("当日汇总超限")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.red)
+                    case .none:
+                        Text("当日无支出记录")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 .padding(.horizontal, 10).padding(.vertical, 6)
                 .background(PaperPalette.drawerSurface(scheme), in: RoundedRectangle(cornerRadius: 10))
@@ -613,12 +631,15 @@ private struct DestinationDrilldownView: View {
 }
 
 private struct LedgerHonestTrendCanvas: View {
-    let values: [Int64?]
+    let values: [TrendDayValue]
     let selectedIndex: Int?
 
     var body: some View {
         Canvas { ctx, size in
-            let present = values.compactMap { $0 }
+            let present = values.compactMap { v -> Int64? in
+                if case .amount(let c) = v { return c }
+                return nil
+            }
             let maxVal = Double(max(100, present.max() ?? 100))
             let padX: CGFloat = 8
             let padY: CGFloat = 12
@@ -634,24 +655,30 @@ private struct LedgerHonestTrendCanvas: View {
                     ctx.stroke(guide, with: .color(PaperPalette.vermilion.opacity(0.35)),
                                style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
                 }
-                guard let val else {
+                switch val {
+                case .none:
                     prev = nil
                     let tick = CGRect(x: x - 1, y: size.height - 5, width: 2, height: 3.5)
                     ctx.fill(Path(tick), with: .color(.secondary.opacity(0.32)))
-                    continue
+                case .overflow:
+                    prev = nil
+                    let r: CGFloat = selectedIndex == idx ? 5.0 : 3.5
+                    ctx.fill(Path(ellipseIn: CGRect(x: x - r, y: padY - r, width: r * 2, height: r * 2)),
+                             with: .color(.red))
+                case .amount(let cents):
+                    let norm = CGFloat(Double(cents) / maxVal)
+                    let pt = CGPoint(x: x, y: size.height - padY - (size.height - padY * 2) * norm)
+                    if let prev {
+                        var seg = Path()
+                        seg.move(to: prev)
+                        seg.addLine(to: pt)
+                        ctx.stroke(seg, with: .color(PaperPalette.vermilion), lineWidth: 2.2)
+                    }
+                    let r: CGFloat = selectedIndex == idx ? 4.8 : 2.8
+                    ctx.fill(Path(ellipseIn: CGRect(x: x - r, y: pt.y - r, width: r * 2, height: r * 2)),
+                             with: .color(PaperPalette.vermilion))
+                    prev = pt
                 }
-                let norm = CGFloat(Double(val) / maxVal)
-                let pt = CGPoint(x: x, y: size.height - padY - (size.height - padY * 2) * norm)
-                if let prev {
-                    var seg = Path()
-                    seg.move(to: prev)
-                    seg.addLine(to: pt)
-                    ctx.stroke(seg, with: .color(PaperPalette.vermilion), lineWidth: 2.2)
-                }
-                let r: CGFloat = selectedIndex == idx ? 4.8 : 2.8
-                ctx.fill(Path(ellipseIn: CGRect(x: x - r, y: pt.y - r, width: r * 2, height: r * 2)),
-                         with: .color(PaperPalette.vermilion))
-                prev = pt
             }
         }
         .accessibilityHidden(true)

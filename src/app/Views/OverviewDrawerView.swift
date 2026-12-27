@@ -311,11 +311,25 @@ struct OverviewDrawerView: View {
         return (try? LedgerEngine.due(snapshot, from: todayKey, through: end)) ?? []
     }
 
+    /// Separate horizon query (`max(monthEnd, today + 30d)`) so cross-month reminders within `remindDaysBefore` surface on time.
+    private var upcomingWithCrossMonthReminders: [LedgerDue] {
+        let todayDate = Day.date(todayKey) ?? Date()
+        let plus30 = Day.key(Day.offset(30, from: todayDate))
+        let horizonEnd = max(currentMonthEndKey, plus30)
+        guard todayKey <= horizonEnd else { return monthDueAll }
+        let all = (try? LedgerEngine.due(snapshot, from: todayKey, through: horizonEnd)) ?? monthDueAll
+        return all.filter { item in
+            if item.date <= currentMonthEndKey { return true }
+            let offset = LedgerFormat.daysBetween(todayKey, item.date) ?? Int.max
+            return offset >= 0 && offset <= item.rule.remindDaysBefore
+        }
+    }
+
     /// Deduplicates by rule ID and surfaces items currently inside their `remindDaysBefore` reminder window first.
     private var dedupedDue: [LedgerDue] {
         var seen = Set<String>()
         var out: [LedgerDue] = []
-        for item in monthDueAll {
+        for item in upcomingWithCrossMonthReminders {
             if seen.insert(item.rule.id).inserted { out.append(item) }
         }
         return out.sorted { lhs, rhs in
@@ -554,10 +568,11 @@ struct OverviewDrawerView: View {
                         let isIncome = due.rule.direction == .income
                         let inReminderWindow = offset >= 0 && offset <= due.rule.remindDaysBefore
                         let badgeColor = isIncome ? PaperPalette.sageInk(scheme) : PaperPalette.accent(scheme)
+                        let isCrossMonth = due.date > currentMonthEndKey
                         let statusTag: String = {
-                            if isIncome { return offset == 0 ? "今日待入" : (inReminderWindow ? "提醒 · \(offset)天后" : "待入") }
+                            if isIncome { return offset == 0 ? "今日待入" : (inReminderWindow ? (isCrossMonth ? "跨月提醒 · \(offset)天后" : "提醒 · \(offset)天后") : "待入") }
                             if offset == 0 { return "今日到期提醒" }
-                            return inReminderWindow ? "提前提醒 · \(offset)天后" : "\(offset) 天后"
+                            return inReminderWindow ? (isCrossMonth ? "跨月提醒 · \(offset)天后" : "提前提醒 · \(offset)天后") : "\(offset) 天后"
                         }()
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 3) {

@@ -921,6 +921,7 @@ struct AccountEditorSheet: View {
                 }
             }
             .onDisappear {
+                photoLoadGen &+= 1
                 if !didCommit {
                     for file in newlySavedPhotos { AccountPhotoStore.remove(named: file) }
                 }

@@ -59,9 +59,16 @@ struct LedgerEntryEditor: View {
         _date = State(initialValue: route.defaultDate)
     }
 
+    /// Real-time account balances strictly as of `model.today` to stay consistent with `WalletStackView`.
+    private var asOfTodayLedger: LedgerSnapshot {
+        var copy = model.ledger
+        copy.entries = model.ledger.entries.filter { $0.businessDate <= model.today }
+        return copy
+    }
+
     private var balanceResult: (values: [String: Int64]?, failed: Bool) {
         do {
-            return (try LedgerEngine.balances(model.ledger), false)
+            return (try LedgerEngine.balances(asOfTodayLedger), false)
         } catch {
             return (nil, true)
         }
@@ -186,8 +193,9 @@ struct LedgerEntryEditor: View {
                 let resolvedTargetRate: Int64
                 if target.currency == .CNY {
                     resolvedTargetRate = LedgerEngine.scale
-                } else if oldTargetCurrency == target.currency, let locked = old.targetRateMicros {
-                    resolvedTargetRate = locked
+                } else if oldTargetCurrency == target.currency {
+                    // Preserve locked target FX, or inherit old source FX when converting a same-currency foreign transfer.
+                    resolvedTargetRate = old.targetRateMicros ?? (old.currency == target.currency ? old.fxRateMicros : try LedgerEngine.quote(target.currency, in: model.ledger))
                 } else {
                     resolvedTargetRate = try LedgerEngine.quote(target.currency, in: model.ledger)
                 }
@@ -272,7 +280,7 @@ struct LedgerEntryEditor: View {
             let oldTargetCur = route.entry?.targetAccountId.flatMap { id in
                 model.ledger.accounts.first { $0.id == id }?.currency
             }
-            let lockedTarget = (route.entry != nil && !refreshFXToToday && oldTargetCur == target.currency && route.entry?.targetRateMicros != nil)
+            let lockedTarget = (route.entry != nil && !refreshFXToToday && oldTargetCur == target.currency && (route.entry?.targetRateMicros != nil || route.entry?.currency == target.currency))
             if !lockedTarget, (try? LedgerEngine.quote(target.currency, in: model.ledger)) == nil {
                 missing.append(target.currency)
             }
@@ -842,9 +850,12 @@ struct RecurringManagerSheet: View {
                         ForEach(model.ledger.rules) { rule in
                             let snap = model.ledger
                             let expectedVer = snap.versions[LedgerChange.recurring(rule).entityId]
-                            let nextDue = rule.paused ? rule.nextDueDate : (nextDueMap[rule.id] ?? rule.nextDueDate)
-                            let daysUntil = LedgerFormat.daysBetween(model.today, nextDue)
+                            let nextDueOpt: String? = rule.paused ? rule.nextDueDate : nextDueMap[rule.id]
+                            let daysUntil = nextDueOpt.flatMap { LedgerFormat.daysBetween(model.today, $0) }
                             let inReminderWindow = !rule.paused && (daysUntil.map { $0 >= 0 && $0 <= rule.remindDaysBefore } ?? false)
+                            let dueSummary = rule.paused
+                                ? "已暂停（计划 \(rule.nextDueDate)）"
+                                : (nextDueOpt.map { "下次未结算 \($0)" } ?? "一年内无未结算期")
                             HStack(spacing: 12) {
                                 Button {
                                     editRoute = RecurringEditRoute(rule: rule, expectedVersion: expectedVer)
@@ -872,7 +883,7 @@ struct RecurringManagerSheet: View {
                                                     .foregroundStyle(.white)
                                             }
                                         }
-                                        Text("\(LedgerFormat.cadenceLabel(rule.cadence)) · 下次未结算 \(nextDue) · \(accountNames[rule.accountId] ?? "账户")")
+                                        Text("\(LedgerFormat.cadenceLabel(rule.cadence)) · \(dueSummary) · \(accountNames[rule.accountId] ?? "账户")")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)

@@ -118,7 +118,7 @@ public struct WidgetSnapshot: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         updatedAtMs = try c.decode(Int64.self, forKey: .updatedAtMs)
         businessDate = try c.decodeIfPresent(String.self, forKey: .businessDate) ?? ""
-        hidden = try c.decodeIfPresent(Bool.self, forKey: .hidden) ?? false
+        hidden = try c.decodeIfPresent(Bool.self, forKey: .hidden) ?? true
         appliedCommands = try c.decodeIfPresent([String].self, forKey: .appliedCommands) ?? []
         todaySmokeCount = try c.decodeIfPresent(Int.self, forKey: .todaySmokeCount)
         todaySpendCents = try c.decodeIfPresent(Int.self, forKey: .todaySpendCents)
