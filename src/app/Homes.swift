@@ -110,10 +110,12 @@ struct ScreenshotButton: View {
     @State private var busy = false
 
     var body: some View {
+        let isBusy = busy
         PhotosPicker(selection: $item, matching: .images, preferredItemEncoding: .current) {
-            Label(busy ? "正在识别…" : "读取截图", systemImage: "text.viewfinder")
-                .padding(.horizontal, 19).frame(height: 44).lens()
+            Label(isBusy ? "正在识别…" : "读取截图", systemImage: "text.viewfinder")
+                .padding(.horizontal, 19).frame(height: 44)
         }
+        .lens()
         .disabled(busy)
         .onChange(of: item) { _, selected in
             guard let selected else { return }

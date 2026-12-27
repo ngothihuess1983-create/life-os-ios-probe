@@ -7,7 +7,7 @@ workflows:
       xcode: latest
       vars:
         MARKETING_VERSION: "0.2.0"
-        BUILD_NUMBER: "7"
+        BUILD_NUMBER: "8"
     cache:
       cache_paths:
         - $CM_BUILD_DIR/.spm

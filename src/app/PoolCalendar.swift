@@ -86,6 +86,8 @@ struct PoolCalendar: View {
                 }
             }
             GeometryReader { geo in
+                let touch = point
+                let reduced = reduce
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 7), spacing: 0) {
                     ForEach(0..<42, id: \.self) { index in cell(index, width: geo.size.width) }
                 }
@@ -94,9 +96,9 @@ struct PoolCalendar: View {
                 .clipShape(RoundedRectangle(cornerRadius: 18))
                 .simultaneousGesture(scrub(geo.size.width))
                 .keyframeAnimator(initialValue: 1.12, trigger: pulse) { content, t in
-                    content.layerEffect(ShaderLibrary.pool(.float2(point), .float(Float(t))),
+                    content.layerEffect(ShaderLibrary.pool(.float2(touch), .float(Float(t))),
                                         maxSampleOffset: CGSize(width: 4, height: 4),
-                                        isEnabled: !reduce && t < 1.12)
+                                        isEnabled: !reduced && t < 1.12)
                 } keyframes: { _ in
                     MoveKeyframe(0.0)
                     LinearKeyframe(1.12, duration: 1.12)
