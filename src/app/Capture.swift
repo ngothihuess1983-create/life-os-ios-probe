@@ -6,7 +6,8 @@ import Vision
 
 enum Capture {
     static func recognizeLines(_ data: Data) throws -> [(text: String, confidence: Float)] {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+        guard data.count <= 32 * 1024 * 1024,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else {
             throw JournalError.invalid
         }
         let options: [CFString: Any] = [
@@ -40,36 +41,23 @@ enum Capture {
         paymentChannel: String?
     ) -> LedgerAccount? {
         let activeCNY = snapshot.accounts.filter { !$0.archived && $0.currency == .CNY }
-        guard !activeCNY.isEmpty else { return nil }
-
-        if let hint = hintKey?.lowercased(), !hint.isEmpty {
-            if let byIcon = activeCNY.first(where: { $0.iconKey.lowercased() == hint }) {
-                return byIcon
-            }
+        if let hint = hintKey, !hint.isEmpty {
+            let matches = activeCNY.filter { $0.iconKey.lowercased() == hint.lowercased() }
+            if !matches.isEmpty { return matches.count == 1 ? matches.first : nil }
         }
-        if let channel = paymentChannel?.lowercased(), !channel.isEmpty {
-            if let byName = activeCNY.first(where: {
-                let lowerName = $0.name.lowercased()
-                return lowerName.contains(channel) || channel.contains(lowerName)
-            }) {
-                return byName
+        if let channel = paymentChannel, !channel.isEmpty {
+            let matches = activeCNY.filter {
+                $0.name.contains(channel) || channel.contains($0.name)
+                    || (channel.contains("微信") && $0.name.contains("微信"))
             }
-            if channel.contains("微信"), let wx = activeCNY.first(where: {
-                $0.iconKey.lowercased() == "wechat" || $0.name.contains("微信")
-            }) {
-                return wx
-            }
-            if channel.contains("支付宝"), let zfb = activeCNY.first(where: {
-                $0.iconKey.lowercased() == "alipay" || $0.name.contains("支付宝")
-            }) {
-                return zfb
-            }
+            return matches.count == 1 ? matches.first : nil
         }
-        return activeCNY.first
+        return activeCNY.count == 1 ? activeCNY.first : nil
     }
 
-    // Only bytes enter the worker. No image or recognized text goes to disk or the Hub.
+    // Only derived fields and a fingerprint persist. Never store image bytes or raw OCR lines.
     static func run(_ data: Data, fact: Fact, date: Date) async throws -> String {
+        guard fact == .expense || fact == .screen, data.count <= 32 * 1024 * 1024 else { throw JournalError.invalid }
         let start = DispatchTime.now().uptimeNanoseconds
         let now = Date()
         let key = Day.key(date)
@@ -128,8 +116,10 @@ enum Capture {
                         voided: false
                     )
                     let priced = try LedgerEngine.priced(rawEntry, in: snapshot)
-                    _ = try ProbeStore.shared.save(.entry(priced), replacing: nil)
-                    let amountText = LedgerFormat.money(cents)
+                    let claim = CaptureDraft(id: captureId, kind: fact.rawValue, value: Int(exactly: cents),
+                                             time: now, day: key, needsReview: false)
+                    try ProbeStore.shared.saveCapture(priced, draft: claim)
+                    let amountText = LedgerText.money(cents)
                     let label = parsed.merchant.isEmpty ? parsed.category : parsed.merchant
                     summary = "已记入 \(account.name) · \(label) \(amountText)"
                 } else {
@@ -143,10 +133,10 @@ enum Capture {
                     )
                     try ProbeStore.shared.stage(draft)
                     summary = matchedAccount == nil && !parsed.needsReview
-                        ? "暂无可用账本账户，已放入待核对"
+                        ? "未唯一匹配到账本账户，已放入待核对"
                         : "已放入待核对"
                 }
-            } else if fact == .screen {
+            } else {
                 let screen = ReceiptParser.parseScreenTimeV2(lines, dateKey: key)
                 let draft = CaptureDraft(
                     id: captureId,
@@ -175,27 +165,6 @@ enum Capture {
                     }
                     try ProbeStore.shared.record(.screen, day: key, fields: fields, capture: draft, time: now)
                     summary = "已记入 屏幕时间 · \(Fact.screen.display(draft.value))"
-                }
-            } else {
-                let draft = ReceiptParser.classify(lines, fact: fact, id: captureId, now: now, key: key)
-                if draft.needsReview {
-                    try ProbeStore.shared.stage(draft)
-                    summary = "已放入待核对"
-                } else if let field = fact.field {
-                    try ProbeStore.shared.record(
-                        fact,
-                        day: key,
-                        fields: [
-                            field: .number(draft.value),
-                            "fingerprint": .string(captureId),
-                            "source": .string("vision")
-                        ],
-                        capture: draft,
-                        time: now
-                    )
-                    summary = "已记入 \(fact.title) · \(fact.display(draft.value))"
-                } else {
-                    summary = "已放入待核对"
                 }
             }
 

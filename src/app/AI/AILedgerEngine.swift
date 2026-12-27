@@ -141,6 +141,8 @@ enum AIConfigurationStore {
     }
 
     static func save(_ config: AIConfiguration) {
+        // A URL with embedded user info or query parameters must never enter preferences.
+        guard (try? AILedgerEngine.resolveCompletionsURL(from: config.baseURL)) != nil else { return }
         UserDefaults.standard.set(config.preset.rawValue, forKey: presetKey)
         UserDefaults.standard.set(config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines), forKey: baseURLPrefix + config.preset.rawValue)
         UserDefaults.standard.set(config.modelName.trimmingCharacters(in: .whitespacesAndNewlines), forKey: modelNamePrefix + config.preset.rawValue)
@@ -167,11 +169,14 @@ enum AIKeychainStore {
             kSecAttrService as String: service,
             kSecAttrAccount as String: accountKey(for: preset)
         ]
-        SecItemDelete(query as CFDictionary)
-        var item = query
-        item[kSecValueData as String] = Data(trimmed.utf8)
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(item as CFDictionary, nil)
+        let values: [String: Any] = [
+            kSecValueData as String: Data(trimmed.utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        if SecItemUpdate(query as CFDictionary, values as CFDictionary) == errSecItemNotFound {
+            let item = query.merging(values) { _, new in new }
+            SecItemAdd(item as CFDictionary, nil)
+        }
     }
 
     static func loadKey(for preset: AIProviderPreset) -> String {
@@ -375,14 +380,18 @@ private struct AIWireChatResponse: Decodable, Sendable {
     let choices: [AIWireChoice]
 }
 
-private struct AIWireErrorBody: Decodable, Sendable {
-    let message: String?
-    let type: String?
+private struct AINumericAmount: Decodable {
+    let amount_yuan: Decimal?
+    let amount: Decimal?
 }
 
-private struct AIWireErrorEnvelope: Decodable, Sendable {
-    let error: AIWireErrorBody?
-    let message: String?
+// Never follow a redirect with a ledger payload or authorization header.
+private final class AINoRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? {
+        nil
+    }
 }
 
 // MARK: - Multi-Model AI Ledger Assistant Engine
@@ -396,51 +405,37 @@ enum AILedgerEngine {
         cfg.timeoutIntervalForResource = 60
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpCookieStorage = nil
-        return URLSession(configuration: cfg)
+        cfg.urlCredentialStorage = nil
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg, delegate: AINoRedirect(), delegateQueue: nil)
     }
 
     private static func isPrivateLANHost(_ host: String) -> Bool {
-        let lower = host.lowercased()
-        if lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower.hasSuffix(".local") {
-            return true
-        }
-        if lower.hasPrefix("192.168.") || lower.hasPrefix("10.") {
-            return true
-        }
-        if lower.hasPrefix("172.") {
-            let octets = lower.split(separator: ".").compactMap { Int($0) }
-            if octets.count == 4 && (16...31).contains(octets[1]) {
-                return true
-            }
-        }
-        return false
+        if ["localhost", "::1", "[::1]"].contains(host.lowercased()) { return true }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        let octets = parts.compactMap { UInt8($0) }
+        guard octets.count == 4, octets.map({ String($0) }).joined(separator: ".") == host else { return false }
+        return octets[0] == 10 || octets[0] == 127
+            || (octets[0] == 192 && octets[1] == 168)
+            || (octets[0] == 172 && (16...31).contains(octets[1]))
     }
 
     static func resolveCompletionsURL(from baseURLString: String) throws -> URL {
-        let trimmed = baseURLString
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !trimmed.isEmpty, let parsed = URL(string: trimmed), let host = parsed.host else {
-            throw AILedgerError.missingBaseURL
+        let trimmed = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.contains("\\"), !trimmed.contains("%"),
+              let parsed = URL(string: trimmed, encodingInvalidCharacters: false),
+              let host = parsed.host, !host.isEmpty, parsed.user == nil, parsed.password == nil,
+              parsed.query == nil, parsed.fragment == nil,
+              (1...65535).contains(parsed.port ?? 443),
+              let scheme = parsed.scheme?.lowercased(), scheme == "https" || scheme == "http"
+        else { throw AILedgerError.missingBaseURL }
+        if scheme == "http" && !isPrivateLANHost(host) {
+            throw AILedgerError.insecureEndpoint(host)
         }
-        let scheme = (parsed.scheme ?? "").lowercased()
-        if scheme == "http" {
-            guard isPrivateLANHost(host) else {
-                throw AILedgerError.insecureEndpoint(host)
-            }
-        } else if scheme != "https" {
-            throw AILedgerError.missingBaseURL
-        }
-
-        let endpointString: String
-        if trimmed.lowercased().hasSuffix("/chat/completions") {
-            endpointString = trimmed
-        } else {
-            endpointString = trimmed + "/chat/completions"
-        }
-        guard let url = URL(string: endpointString) else {
-            throw AILedgerError.missingBaseURL
-        }
+        let root = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let endpoint = root.lowercased().hasSuffix("/chat/completions") ? root : root + "/chat/completions"
+        guard let url = URL(string: endpoint), url.host == host else { throw AILedgerError.missingBaseURL }
         return url
     }
 
@@ -587,7 +582,7 @@ enum AILedgerEngine {
     private static func buildSystemPrompt(snapshot: LedgerSnapshot, todayKey: String) -> String {
         let activeAccounts = snapshot.accounts
             .filter { !$0.archived }
-            .map { "\($0.name)(\(LedgerFormat.accountKindLabel($0.kind)),\($0.currency.rawValue))" }
+            .map { "\($0.name)(\(LedgerText.accountKindLabel($0.kind)),\($0.currency.rawValue))" }
             .joined(separator: "、")
         let accountLine = activeAccounts.isEmpty ? "暂无活跃账户" : activeAccounts
         return """
@@ -601,12 +596,29 @@ enum AILedgerEngine {
         """
     }
 
-    private static func decodeArguments(_ rawJSON: String) -> [String: JSONValue] {
-        guard let data = rawJSON.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode([String: JSONValue].self, from: data) else {
-            return [:]
+    private static func decodeArguments(_ rawJSON: String, for name: String) -> [String: JSONValue]? {
+        guard rawJSON.utf8.count <= 16_384,
+              let args = try? JSONDecoder().decode([String: JSONValue].self, from: Data(rawJSON.utf8)),
+              let spec = toolDefinitions().first(where: { $0.function.name == name }),
+              case .object(let schema) = spec.function.parameters,
+              case .object(let properties)? = schema["properties"] else { return nil }
+        for (key, value) in args {
+            if name == "add_ledger_entry" && (key == "amount_yuan" || key == "amount") { continue }
+            guard properties[key] != nil else { return nil }
+            if key == "days" || key == "limit" {
+                guard let n = value.intValue, key == "days" ? [30, 90].contains(n) : (1...50).contains(n)
+                else { return nil }
+                continue
+            }
+            guard let text = value.stringValue else { return nil }
+            if key.hasSuffix("_date") && Day.date(text) == nil { return nil }
+            if key == "month" && Day.date(text + "-01") == nil { return nil }
+            if key == "type" && LedgerType(rawValue: text) == nil { return nil }
         }
-        return decoded
+        if let from = args["start_date"]?.stringValue, let to = args["end_date"]?.stringValue, from > to {
+            return nil
+        }
+        return args
     }
 
     private static func encodeToolJSON(_ value: JSONValue) -> String {
@@ -619,24 +631,16 @@ enum AILedgerEngine {
         return text
     }
 
-    private static func parseArgCents(_ args: [String: JSONValue]) -> Int64? {
-        let rawVal = args["amount_yuan"] ?? args["amount"]
-        guard let rawVal else { return nil }
-        switch rawVal {
-        case .int(let n):
-            guard n > 0 else { return nil }
-            return LedgerFormat.parseCents(String(n))
-        case .double(let d):
-            guard d.isFinite, d > 0 else { return nil }
-            return LedgerFormat.parseCents(String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), d))
-        case .string(let s):
-            let cleaned = s.replacingOccurrences(of: "¥", with: "")
-                .replacingOccurrences(of: "￥", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return LedgerFormat.parseCents(cleaned)
-        default:
-            return nil
+    private static func parseArgCents(_ args: [String: JSONValue], raw: String) -> Int64? {
+        guard (args["amount_yuan"] == nil) != (args["amount"] == nil) else { return nil }
+        if var text = (args["amount_yuan"] ?? args["amount"])?.stringValue {
+            if text.first == "¥" || text.first == "￥" { text.removeFirst() }
+            return LedgerText.parseCents(text)
         }
+        // Decode the original token directly, avoiding binary rounding of fractional cents.
+        guard let amount = try? JSONDecoder().decode(AINumericAmount.self, from: Data(raw.utf8)),
+              var value = amount.amount_yuan ?? amount.amount else { return nil }
+        return LedgerText.parseCents(NSDecimalString(&value, Locale(identifier: "en_US_POSIX")))
     }
 
     private static func resolveAccount(
@@ -645,33 +649,30 @@ enum AILedgerEngine {
         excludingId: String? = nil
     ) -> LedgerAccount? {
         let active = snapshot.accounts.filter { !$0.archived && $0.id != excludingId }
-        if let raw = query?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-            let lower = raw.lowercased()
-            if let exact = active.first(where: { $0.id == raw || $0.name.lowercased() == lower }) {
-                return exact
-            }
-            if let partial = active.first(where: {
-                $0.name.lowercased().contains(lower) || lower.contains($0.name.lowercased())
-            }) {
-                return partial
-            }
-            if let inferred = ReceiptParser.inferPaymentChannel(raw),
-               let hint = inferred.accountHintKey?.lowercased(),
-               let byIcon = active.first(where: { $0.iconKey.lowercased() == hint }) {
-                return byIcon
-            }
+        guard let raw = query?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return excludingId == nil ? active.first(where: { $0.currency == .CNY }) : nil
         }
-        return active.first(where: { $0.currency == .CNY }) ?? active.first
+        let exact = active.filter { $0.id == raw || $0.name.lowercased() == raw.lowercased() }
+        if !exact.isEmpty { return exact.count == 1 ? exact.first : nil }
+        let hint = ReceiptParser.inferPaymentChannel(raw)?.accountHintKey
+        let matches = active.filter { $0.name.localizedCaseInsensitiveContains(raw) || $0.iconKey.lowercased() == hint }
+        return matches.count == 1 ? matches.first : nil
     }
 
     static func executeToolLocally(
         name: String,
         argumentsJSON: String,
         todayKey: String,
-        repository: LedgerRepository = ProbeStore.shared,
+        repository: LedgerRepository,
         autoCommitConfirmed: Bool = false
     ) -> (resultJSON: String, summary: AIToolExecutionSummary, pendingAction: PendingAIAction?) {
-        let args = decodeArguments(argumentsJSON)
+        func failure(_ message: String) -> (String, AIToolExecutionSummary, PendingAIAction?) {
+            (encodeToolJSON(.object(["error": .string(message)])),
+             AIToolExecutionSummary(id: UUID().uuidString, toolName: name, title: "工具执行失败", detail: message), nil)
+        }
+        guard Day.date(todayKey) != nil, let args = decodeArguments(argumentsJSON, for: name) else {
+            return failure("工具名、日期或参数无效")
+        }
         let snapshot: LedgerSnapshot
         do {
             snapshot = try repository.ledgerSnapshot()
@@ -723,15 +724,20 @@ enum AILedgerEngine {
                 }
             }
 
-            let totals = try? LedgerEngine.totals(expenses)
+            let totals: LedgerTotals?
             var byCategory: [String: Int64] = [:]
             var byMerchant: [String: Int64] = [:]
-            for item in expenses {
-                let catKey = item.category.isEmpty ? "其他" : item.category
-                byCategory[catKey] = LedgerFormat.safeAdd(byCategory[catKey, default: 0], item.baseCents) ?? byCategory[catKey, default: 0]
-                if !item.merchant.isEmpty {
-                    byMerchant[item.merchant] = LedgerFormat.safeAdd(byMerchant[item.merchant, default: 0], item.baseCents) ?? byMerchant[item.merchant, default: 0]
+            do {
+                totals = try LedgerEngine.totals(expenses)
+                for item in expenses {
+                    let key = item.category.isEmpty ? "其他" : item.category
+                    byCategory[key] = try LedgerEngine.add(byCategory[key, default: 0], item.baseCents)
+                    if !item.merchant.isEmpty {
+                        byMerchant[item.merchant] = try LedgerEngine.add(byMerchant[item.merchant, default: 0], item.baseCents)
+                    }
                 }
+            } catch {
+                return failure("金额溢出或账单数据异常")
             }
 
             let topCats = byCategory
@@ -741,7 +747,7 @@ enum AILedgerEngine {
                     .object([
                         "category": .string(pair.key),
                         "expense_cents": .int(pair.value),
-                        "expense_display": .string(LedgerFormat.money(pair.value))
+                        "expense_display": .string(LedgerText.money(pair.value))
                     ])
                 }
             let topMerchants = byMerchant
@@ -751,7 +757,7 @@ enum AILedgerEngine {
                     .object([
                         "merchant": .string(pair.key),
                         "expense_cents": .int(pair.value),
-                        "expense_display": .string(LedgerFormat.money(pair.value))
+                        "expense_display": .string(LedgerText.money(pair.value))
                     ])
                 }
 
@@ -763,12 +769,12 @@ enum AILedgerEngine {
                 "has_records": .bool(totals != nil),
                 "expense_count": .int(Int64(totals?.count ?? 0)),
                 "total_expense_cents": totals.map { .int($0.expenseCents) } ?? .null,
-                "total_expense_display": .string(totals.map { LedgerFormat.money($0.expenseCents) } ?? "暂无支出记录"),
+                "total_expense_display": .string(totals.map { LedgerText.money($0.expenseCents) } ?? "暂无支出记录"),
                 "excluded_transfer_and_repayment_count": .int(Int64(excludedTransferCount)),
                 "top_categories": .array(topCats),
                 "top_merchants": .array(topMerchants)
             ])
-            let badgeDetail = totals.map { "\(LedgerFormat.money($0.expenseCents))（\($0.count) 笔）" } ?? "暂无支出记录"
+            let badgeDetail = totals.map { "\(LedgerText.money($0.expenseCents))（\($0.count) 笔）" } ?? "暂无支出记录"
             let summary = AIToolExecutionSummary(
                 id: UUID().uuidString,
                 toolName: name,
@@ -822,9 +828,9 @@ enum AILedgerEngine {
                     "id": .string(entry.id),
                     "business_date": .string(entry.businessDate),
                     "type": .string(entry.type.rawValue),
-                    "type_label": .string(LedgerFormat.entryTypeLabel(entry.type)),
-                    "amount_display": .string(LedgerFormat.money(entry.amountCents, currency: entry.currency)),
-                    "base_cny_display": .string(LedgerFormat.money(entry.baseCents, currency: .CNY)),
+                    "type_label": .string(LedgerText.entryTypeLabel(entry.type)),
+                    "amount_display": .string(LedgerText.money(entry.amountCents, currency: entry.currency)),
+                    "base_cny_display": .string(LedgerText.money(entry.baseCents, currency: .CNY)),
                     "account_name": .string(accName),
                     "target_account_name": targetName.map { .string($0) } ?? .null,
                     "category": .string(entry.category),
@@ -858,7 +864,9 @@ enum AILedgerEngine {
                 let endDateObj = Day.offset(horizonDays - 1, from: startDateObj)
                 let endKey = Day.key(endDateObj)
                 let upcomingAll = try LedgerEngine.due(snapshot, from: asOfDate, through: endKey)
-                let currentBalances = try LedgerEngine.balances(snapshot)
+                var current = snapshot
+                current.entries.removeAll { $0.businessDate > asOfDate }
+                let currentBalances = try LedgerEngine.balances(current)
                 let curve = try LedgerEngine.projection(snapshot, from: asOfDate, days: horizonDays)
                 let projectedBalances = curve.last?.balances ?? currentBalances
 
@@ -867,9 +875,9 @@ enum AILedgerEngine {
                     return .object([
                         "date": .string(item.date),
                         "title": .string(item.rule.title),
-                        "amount_display": .string(LedgerFormat.money(item.rule.amountCents, currency: item.rule.currency)),
+                        "amount_display": .string(LedgerText.money(item.rule.amountCents, currency: item.rule.currency)),
                         "account_name": .string(accName),
-                        "cadence": .string(LedgerFormat.cadenceLabel(item.rule.cadence))
+                        "cadence": .string(LedgerText.cadenceLabel(item.rule.cadence))
                     ])
                 }
 
@@ -879,7 +887,7 @@ enum AILedgerEngine {
                         "date": .string(item.date),
                         "direction": .string(item.rule.direction.rawValue),
                         "title": .string(item.rule.title),
-                        "amount_display": .string(LedgerFormat.money(item.rule.amountCents, currency: item.rule.currency)),
+                        "amount_display": .string(LedgerText.money(item.rule.amountCents, currency: item.rule.currency)),
                         "account_name": .string(accName)
                     ])
                 }
@@ -890,8 +898,8 @@ enum AILedgerEngine {
                     return .object([
                         "account_name": .string(acc.name),
                         "currency": .string(acc.currency.rawValue),
-                        "current_balance": .string(LedgerFormat.money(nowVal, currency: acc.currency)),
-                        "projected_balance": .string(LedgerFormat.money(futVal, currency: acc.currency))
+                        "current_balance": .string(LedgerText.money(nowVal, currency: acc.currency)),
+                        "projected_balance": .string(LedgerText.money(futVal, currency: acc.currency))
                     ])
                 }
 
@@ -925,7 +933,7 @@ enum AILedgerEngine {
             }
 
         case "add_ledger_entry":
-            guard let amountCents = parseArgCents(args), amountCents > 0 else {
+            guard let amountCents = parseArgCents(args, raw: argumentsJSON), amountCents > 0 else {
                 let err = "缺少有效正数金额 amount_yuan"
                 return (
                     encodeToolJSON(.object(["error": .string(err)])),
@@ -935,10 +943,12 @@ enum AILedgerEngine {
             }
 
             let rawType = args["type"]?.stringValue?.lowercased() ?? "expense"
-            let entryType = LedgerType(rawValue: rawType) ?? .expense
+            guard let entryType = LedgerType(rawValue: rawType),
+                  entryType == .transfer || entryType == .repayment || args["target_account_name"] == nil
+            else { return failure("账单类型或目标账户无效") }
             let accountQuery = args["account_name"]?.stringValue
-            guard let account = resolveAccount(named: accountQuery, in: snapshot) else {
-                let err = "暂无可用的活跃账本账户，请先在钱包创建账户"
+            guard let account = resolveAccount(named: accountQuery, in: snapshot), account.currency == .CNY else {
+                let err = "请明确指定唯一的活跃人民币账户"
                 return (
                     encodeToolJSON(.object(["error": .string(err)])),
                     AIToolExecutionSummary(id: UUID().uuidString, toolName: name, title: "缺少可用账户", detail: err),
@@ -1001,8 +1011,9 @@ enum AILedgerEngine {
 
             do {
                 let priced = try LedgerEngine.priced(rawEntry, in: snapshot)
-                let amountDisplay = LedgerFormat.money(priced.amountCents, currency: priced.currency)
-                let typeLabel = LedgerFormat.entryTypeLabel(priced.type)
+                try LedgerChange.entry(priced).validate(in: snapshot)
+                let amountDisplay = LedgerText.money(priced.amountCents, currency: priced.currency)
+                let typeLabel = LedgerText.entryTypeLabel(priced.type)
                 let subject = priced.merchant.isEmpty ? priced.category : priced.merchant
                 let actionSummary: String
                 if let targetName = targetAccount?.name {
@@ -1075,10 +1086,13 @@ enum AILedgerEngine {
     @discardableResult
     static func confirmAction(
         _ action: PendingAIAction,
-        into repository: LedgerRepository = ProbeStore.shared
+        into repository: LedgerRepository
     ) throws -> LedgerEntry {
         let snapshot = try repository.ledgerSnapshot()
+        guard !action.dismissed, action.id == action.entry.id, action.entry.source == "ai_assistant",
+              !action.entry.voided else { throw JournalError.invalid }
         if let existing = snapshot.entries.first(where: { $0.id == action.entry.id }) {
+            guard existing == action.entry else { throw JournalError.stale }
             return existing
         }
         let priced: LedgerEntry
@@ -1087,8 +1101,35 @@ enum AILedgerEngine {
         } catch {
             throw AILedgerError.invalidAction(error.localizedDescription)
         }
+        guard !action.confirmed, priced == action.entry,
+              snapshot.accounts.contains(where: { !$0.archived && $0.id == priced.accountId && $0.name == action.accountName })
+        else { throw JournalError.stale }
+        if let target = priced.targetAccountId {
+            guard snapshot.accounts.contains(where: { !$0.archived && $0.id == target && $0.name == action.targetAccountName })
+            else { throw JournalError.stale }
+        }
+        try LedgerChange.entry(priced).validate(in: snapshot)
         _ = try repository.save(.entry(priced), replacing: nil)
         return priced
+    }
+
+    private static func responseData(for request: URLRequest, session: URLSession) async throws -> Data {
+        let (bytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw AILedgerError.invalidResponse("非 HTTP 响应")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw AILedgerError.httpError(http.statusCode, "服务端未接受请求")
+        }
+        let limit = 2 * 1024 * 1024
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < limit else {
+                throw AILedgerError.invalidResponse("响应超过大小限制")
+            }
+            data.append(byte)
+        }
+        return data
     }
 
     private static func callCompletionsAPI(
@@ -1119,20 +1160,9 @@ enum AILedgerEngine {
         }
 
         let session = makeSession()
-        defer { session.finishTasksAndInvalidate() }
+        defer { session.invalidateAndCancel() }
 
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw AILedgerError.invalidResponse("非 HTTP 响应")
-        }
-        guard (200...299).contains(http.statusCode) else {
-            let errEnvelope = try? JSONDecoder().decode(AIWireErrorEnvelope.self, from: data)
-            let rawDetail = errEnvelope?.error?.message
-                ?? errEnvelope?.message
-                ?? String(data: data.prefix(240), encoding: .utf8)
-                ?? "未知服务端错误"
-            throw AILedgerError.httpError(http.statusCode, rawDetail)
-        }
+        let data = try await responseData(for: request, session: session)
 
         let decoded: AIWireChatResponse
         do {
@@ -1146,13 +1176,13 @@ enum AILedgerEngine {
         return first.message
     }
 
-    // Runs the multi-round OpenAI-compatible chat + tool-calling loop against ProbeStore + LedgerEngine.
+    // Runs the multi-round OpenAI-compatible chat + tool-calling loop against the supplied repository.
     static func send(
         userText: String,
         history: [AIChatMessage],
         config: AIConfiguration = AIConfigurationStore.load(),
         apiKeyOverride: String? = nil,
-        repository: LedgerRepository = ProbeStore.shared,
+        repository: LedgerRepository,
         today: Date = Date()
     ) async throws -> AILedgerReply {
         let trimmedModel = config.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1162,6 +1192,9 @@ enum AILedgerEngine {
         let endpointURL = try resolveCompletionsURL(from: config.baseURL)
         let resolvedKey = (apiKeyOverride ?? AIKeychainStore.loadKey(for: config.preset))
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard resolvedKey.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw AILedgerError.invalidAction("密钥包含无效字符")
+        }
         if config.preset.requiresAPIKey && resolvedKey.isEmpty {
             throw AILedgerError.missingAPIKey(config.preset.displayName)
         }
@@ -1234,6 +1267,9 @@ enum AILedgerEngine {
                 toolCalls: calls
             ))
 
+            guard calls.count <= 8, calls.allSatisfy({ $0.type == "function" }) else {
+                throw AILedgerError.invalidResponse("工具调用过多或类型错误")
+            }
             for call in calls {
                 let outcome = executeToolLocally(
                     name: call.function.name,
@@ -1270,6 +1306,9 @@ enum AILedgerEngine {
         let endpointURL = try resolveCompletionsURL(from: config.baseURL)
         let resolvedKey = (apiKeyOverride ?? AIKeychainStore.loadKey(for: config.preset))
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard resolvedKey.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw AILedgerError.invalidAction("密钥包含无效字符")
+        }
         if config.preset.requiresAPIKey && resolvedKey.isEmpty {
             throw AILedgerError.missingAPIKey(config.preset.displayName)
         }
@@ -1291,21 +1330,11 @@ enum AILedgerEngine {
         }
 
         let session = makeSession()
-        defer { session.finishTasksAndInvalidate() }
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw AILedgerError.invalidResponse("非 HTTP 响应")
-        }
-        guard (200...299).contains(http.statusCode) else {
-            let errEnvelope = try? JSONDecoder().decode(AIWireErrorEnvelope.self, from: data)
-            let detail = errEnvelope?.error?.message
-                ?? errEnvelope?.message
-                ?? String(data: data.prefix(200), encoding: .utf8)
-                ?? "未知服务端错误"
-            throw AILedgerError.httpError(http.statusCode, detail)
-        }
+        defer { session.invalidateAndCancel() }
+        let data = try await responseData(for: request, session: session)
         let decoded = try JSONDecoder().decode(AIWireChatResponse.self, from: data)
-        let preview = (decoded.choices.first?.message.content ?? "OK")
+        guard let first = decoded.choices.first else { throw AILedgerError.invalidResponse("模型返回空 choices") }
+        let preview = (first.message.content ?? "OK")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return "连接成功 · \(config.preset.displayName) (\(trimmedModel))：\(String(preview.prefix(32)))"
     }

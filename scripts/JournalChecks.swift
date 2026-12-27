@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import Synchronization
 
 // Compiled separately by apple-check.sh. No app container or live records are opened.
 @main
@@ -7,6 +9,10 @@ enum JournalChecks {
         try ledger()
         try hardening()
         if CommandLine.arguments.contains("--ledger-events") { return }
+        try checkCaptureAndHealth()
+        try checkCSV()
+        try checkBackup()
+        try checkAssistant()
         let key = "2026-12-27"
         func event(_ id: String, _ kind: String, _ values: [String: JSONValue],
                    entity: String? = nil, parents: [String] = []) -> SyncEvent {
@@ -217,6 +223,15 @@ extension JournalChecks {
             catch {}
         }
         let sample = LedgerFixtures.sample
+        var unsafe = sample.accounts[0]
+        unsafe.initialCents = 9_007_199_254_740_992
+        reject { try LedgerChange.account(unsafe).validate(in: sample) }
+        unsafe.initialCents = 0
+        unsafe.id = String(repeating: "a", count: 128)
+        reject { try LedgerChange.account(unsafe).validate(in: sample) }
+        var malformed = try LedgerChange.entry(sample.entries[0]).payload()
+        malformed["base_cents"] = .int(1)
+        reject { try LedgerChange.decode(kind: "ledger.entry", payload: malformed) }
 
         // 1. Widget spend = legacy P0 facts + live v3 expenses in CNY; nil only when both are silent.
         let ledgerOnly = try LedgerEngine.daySpend(legacy: nil, entries: sample.entries, day: "2026-12-28")
@@ -289,8 +304,16 @@ extension JournalChecks {
                                  accountId: "bank", businessDate: "2026-12-31", recurringRuleId: "rent",
                                  source: "recurring")
         try LedgerChange.entry(posted).validate(in: history)
+        var dated = history
+        dated.entries.append(posted)
+        let projected = try LedgerEngine.projection(dated, from: "2026-12-28", days: 30)
+        precondition(projected[0].balances["bank"] == 1005000 && projected[3].balances["bank"] == 825000)
         history.entries.append(posted)
         history.rules[0].accountId = "wx"
+        let archive = try LedgerBackupService.exportJSONData(from: history)
+        let fresh = CheckLedger(LedgerSnapshot())
+        _ = try LedgerBackupService.restore(data: archive, into: fresh)
+        precondition(fresh.ledgerSnapshot().entries.contains(posted))
         var edited = posted
         edited.note = "edited after the rule moved"
         try LedgerChange.entry(edited).validate(in: history)
@@ -317,5 +340,274 @@ extension JournalChecks {
         var clash = next
         clash.businessDate = "2026-12-31"
         reject { try LedgerChange.entry(clash).validate(in: history) }
+    }
+}
+
+// No live DB, network session, preferences or credentials. The mock commits a copy
+// only after every step succeeds, and can fail after any number of staged writes.
+private final class CheckLedger: LedgerRestoreRepository {
+    private let state: Mutex<LedgerSnapshot>
+    private let failAt: Int?
+
+    init(_ initial: LedgerSnapshot = LedgerFixtures.sample, failAt: Int? = nil) {
+        state = Mutex(initial)
+        self.failAt = failAt
+    }
+
+    func ledgerSnapshot() -> LedgerSnapshot { state.withLock { $0 } }
+
+    private func apply(_ change: LedgerChange, to book: inout LedgerSnapshot, restoring: Bool = false) throws -> String {
+        try change.validate(in: book, restoringHistory: restoring)
+        switch change {
+        case .entry(let value):
+            book.entries.removeAll { $0.id == value.id }
+            book.entries.append(value)
+        case .account(let value):
+            book.accounts.removeAll { $0.id == value.id }
+            book.accounts.append(value)
+        case .recurring(let value):
+            book.rules.removeAll { $0.id == value.id }
+            book.rules.append(value)
+        case .rate(let value):
+            book.rates.removeAll { $0.id == value.id }
+            book.rates.append(value)
+        }
+        let version = UUID().uuidString
+        book.versions[change.entityId] = version
+        return version
+    }
+
+    func save(_ change: LedgerChange, replacing version: String?) throws -> String {
+        try state.withLock { book in
+            guard book.versions[change.entityId] == version else { throw JournalError.stale }
+            return try apply(change, to: &book)
+        }
+    }
+
+    func applyRestore(_ changes: [LedgerChange], expected: LedgerSnapshot) throws {
+        try state.withLock { book in
+            guard book == expected else { throw JournalError.stale }
+            var staged = book
+            for (index, change) in changes.enumerated() {
+                if index == failAt { throw JournalError.stale }
+                _ = try apply(change, to: &staged, restoring: true)
+            }
+            book = staged
+        }
+    }
+}
+
+extension JournalChecks {
+    private static func mustFail<T>(_ body: () throws -> T) {
+        do { _ = try body(); preconditionFailure("Expected rejection") } catch {}
+    }
+
+    static func checkCaptureAndHealth() throws {
+        let date = "2026-12-28"
+        func receipt(_ lines: [String], confidence: Float = 0.68) -> ReceiptV2Result {
+            ReceiptParser.parseReceiptV2(lines.map { ($0, confidence) }, dateKey: date)
+        }
+        let wechat = receipt(["微信支付", "支付成功", "瑞幸咖啡", "-16.50", "支付方式", "零钱", "申请退款"])
+        precondition(wechat.confidence >= 0.72 && !wechat.needsReview && !wechat.isRefundOrIncome)
+        precondition(wechat.merchant == "瑞幸咖啡" && wechat.category == "饮品" && wechat.brandKey == "luckin")
+        precondition(wechat.amountCents == 1650 && wechat.accountHintKey == "wechat")
+        let alipay = receipt(["支付宝", "商户名称：街角小店", "原价 ¥60.00 优惠 ¥5.00 实付 ¥55.00"])
+        precondition(alipay.merchant == "街角小店" && alipay.paymentChannel == "支付宝")
+        precondition(alipay.amountCents == 5500 && !alipay.needsReview)
+        let meal = receipt(["美团外卖", "划线价", "¥36.80", "优惠 ¥5.00", "实付款", "31.80", "微信支付"])
+        precondition(meal.amountCents == 3180 && meal.brandKey == "meituan" && meal.category == "外卖")
+        precondition(!meal.needsReview && meal.businessDate == date)
+        for (merchant, key) in [("饿了么","eleme"), ("京东","jd"), ("霸王茶姬","chagee"),
+                                ("罗森","lawson"), ("Apple Store","apple"), ("Steam","steam")] {
+            precondition(receipt([merchant, "实付 9.90"]).brandKey == key)
+        }
+        for status in ["已退款", "部分退款", "收到转账", "收款成功", "支付失败", "待付款"] {
+            let invalid = receipt([status, "实付 ¥21.50"])
+            precondition(invalid.needsReview && invalid.amountCents == nil)
+        }
+        for text in ["划价 ¥50", "原价 ¥30", "优惠 ¥1", "~~¥50~~", "¥1\u{0336}2", "实付 ¥1.234",
+                     "实付 ¥0", "实付 ¥18.00 实付 ¥12.00", "实付 ¥123456789012345678901"] {
+            precondition(receipt([text], confidence: 1).needsReview)
+        }
+        precondition(receipt(["微信支付", "账户余额 ¥125"]).needsReview)
+        precondition(receipt(["支付宝", "应付金额 ¥125"]).needsReview)
+        for confidence in [Float.nan, .infinity, 0.64] {
+            precondition(receipt(["实付 ¥9.90"], confidence: confidence).needsReview)
+        }
+        func screen(_ lines: [String]) -> ScreenTimeV2Result {
+            ReceiptParser.parseScreenTimeV2(lines.map { ($0, 0.91) }, dateKey: date)
+        }
+        let usage = screen(["屏幕使用时间", "3小时12分钟", "30分钟", "最常使用",
+                            "哔哩哔哩 1小时2分钟", "英雄联盟", "40分钟", "哔哩哔哩 30分钟"])
+        precondition(!usage.needsReview && usage.totalMinutes == 192)
+        precondition(usage.topApps == [ScreenTimeAppUsage(name: "哔哩哔哩", minutes: 62),
+                                       ScreenTimeAppUsage(name: "英雄联盟", minutes: 40)])
+        for lines in [["昨日 3小时"], ["日均 2小时"], ["总计 25小时"], ["总计 1小时75分钟"],
+                      ["总计 2小时","总计 3小时"], ["最常使用","Bilibili 18分钟"],
+                      ["总计 10分钟","最常使用","League 20分钟"]] {
+            precondition(screen(lines).needsReview)
+        }
+
+        let base = Date(timeIntervalSince1970: 0)
+        func at(_ minutes: Int) -> Date { base.addingTimeInterval(TimeInterval(minutes * 60)) }
+        let sleep = SleepTimeline.summarize([
+            (at(-5), at(120), .unspecified), (at(0), at(30), .deep), (at(5), at(30), .deep),
+            (at(30), at(90), .core), (at(50), at(60), .awake), (at(90), at(120), .rem),
+            (at(120), at(130), .awake)
+        ], from: base, to: at(130))
+        precondition(sleep?.totalMinutes == 110 && sleep?.deepMinutes == 30 && sleep?.coreMinutes == 50)
+        precondition(sleep?.awakeMinutes == 10 && sleep?.remMinutes == 30 && sleep?.wakeTime == at(120))
+        precondition(SleepTimeline.summarize([], from: base, to: at(30)) == nil)
+        let missing = SleepTimeline.summarize([(base, at(20), .unspecified)], from: base, to: at(15))
+        precondition(missing?.totalMinutes == 15 && missing?.remMinutes == nil)
+    }
+}
+
+extension JournalChecks {
+    static func checkCSV() throws {
+        precondition(LedgerText.parseCents("1,234.5") == 123450)
+        precondition(LedgerText.parseCents("90071992547409.91") == 9_007_199_254_740_991)
+        precondition(LedgerText.money(Int64.min) == "-¥92,233,720,368,547,758.08")
+        for text in ["90071992547409.92", "-1", "0", "1.005", "1,23.4", "1.", "1e2", "1 2"] {
+            precondition(LedgerText.parseCents(text) == nil)
+        }
+        let repo = CheckLedger()
+        let header = "交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注"
+        let row = "2026-12-28 08:00:00,商户消费,美团,\"午餐,套餐\",支出,￥28.50,零钱,支付成功,TEST001\t,/,/"
+        let wx = "\u{FEFF}微信支付账单明细\r\n" + String(repeating: "说明\r\n", count: 15)
+            + [header, row, row,
+               "2026-12-28,商户消费,店,/,支出,25,零钱,部分退款,T2,/,/",
+               "2026-12-28,信用卡还款,信用卡,/,支出,200,工资卡,支付成功,T3,/,/",
+               "2026-12-28,转账,未知,/,支出,200,零钱,支付成功,T4,/,/",
+               "2026-02-30,消费,店,/,支出,1,零钱,支付成功,T5,/,/",
+               "2026-12-28,消费,店,/,支出,1.234,零钱,支付成功,T6,/,/"].joined(separator: "\r\n")
+        let bytes = Data([0]) + Data(wx.utf8)
+        let preview = try BillCSVImporter.preview(data: bytes.dropFirst(), snapshot: repo.ledgerSnapshot())
+        precondition(preview.source == .wechat && preview.totalDataRows == 7)
+        precondition(preview.readyRows.map(\.type) == [.expense, .repayment] && preview.skippedRows.count == 4)
+        precondition(preview.readyRows[0].rowNumber == 18 && preview.readyRows[0].note == "午餐,套餐")
+        precondition(preview.totalExpenseCents == 2850 && preview.duplicateRows.count == 1)
+        let committed = try BillCSVImporter.commit(preview, into: repo)
+        precondition(committed.importedCount == 2 && committed.importedExpenseCents == 2850)
+        let replay = try BillCSVImporter.commit(preview, into: repo)
+        precondition(replay.importedCount == 0 && replay.duplicateSkippedCount == 3)
+
+        let alipay = "交易时间,交易分类,交易对方,收/支,金额（元）,交易状态,交易订单号\n"
+            + "2026/12/28 09:30:00,餐饮,瑞幸咖啡,支出,16.50,交易成功,TEST001\n"
+            + "2026/12/28 09:31:00,工资,测试,收入,100,交易成功,/"
+        let gb = Data(base64Encoded: "vbvS18qxvOQsvbvS17fWwOAsvbvS17bUt70sytUv1qcsvfC27qOo1KqjqSy9u9LX17TMrCy9u9LXtqm1pbrFCjIwMjYvMTIvMjggMDk6MzA6MDAsss3S+yzI8NDSv6e3yCzWp7P2LDE2LjUwLL270tezybmmLFRFU1QwMDEKMjAyNi8xMi8yOCAwOTozMTowMCy5pNfKLLLiytQsytXI6ywxMDAsvbvS17PJuaYsLw==")!
+        let decoded = try BillCSVImporter.decodeCSVData(gb)
+        precondition(decoded == alipay)
+        let first = try BillCSVImporter.importCSV(data: gb, into: repo)
+        let second = try BillCSVImporter.importCSV(data: Data(alipay.utf8), into: repo)
+        precondition(first.source == .alipay && first.importedCount == 2)
+        precondition(first.importedExpenseCents == 1650 && first.importedIncomeCents == 10000)
+        precondition(second.importedCount == 0 && second.duplicateSkippedCount == 2)
+        precondition(BillCSVImporter.parseCSVRecords("\"甲\"\"乙\",\"丙\n丁\"") == [["甲\"乙", "丙\n丁"]])
+        for bad in ["交易时间,交易单号,收/支", "未知表头", header + "\n\"未闭合"] {
+            mustFail { try BillCSVImporter.preview(text: bad, snapshot: repo.ledgerSnapshot()) }
+        }
+        mustFail { try BillCSVImporter.preview(text: wx, snapshot: LedgerSnapshot()) }
+    }
+
+    static func checkBackup() throws {
+        var book = LedgerFixtures.sample
+        book.accounts[0].customPhotoPath = "private-avatar.jpg"
+        book.entries[1].voided = true
+        let data = try LedgerBackupService.exportJSONData(from: book)
+        let text = String(decoding: data, as: UTF8.self)
+        precondition(!text.contains("private-avatar"))
+        let envelope = try JSONDecoder().decode(LedgerBackupEnvelope.self, from: data)
+        let canonical = JSONEncoder()
+        canonical.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let bytes = try canonical.encode(envelope.payload)
+        let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        precondition(hash == envelope.checksumSHA256 && hash.count == 64)
+
+        let empty = CheckLedger(LedgerSnapshot())
+        let result = try LedgerBackupService.restore(data: data, into: empty)
+        precondition(result.report.checksumVerified && result.appliedEntries == 4 && result.appliedAccounts == 4)
+        let restored = empty.ledgerSnapshot()
+        precondition(restored.entries.first(where: { $0.id == "pay" })?.voided == true)
+        let again = try LedgerBackupService.restore(data: data, into: empty)
+        precondition(again.appliedEntries == 0 && restored == empty.ledgerSnapshot())
+
+        let original = LedgerSnapshot(accounts: [book.accounts[0]])
+        let live = CheckLedger(original)
+        let altered = Data(text.replacingOccurrences(of: "1650", with: "1651").utf8)
+        let report = LedgerBackupService.inspect(data: altered, against: original)
+        precondition(!report.checksumVerified && !report.isValid)
+        var forged = book
+        forged.entries[0].baseCents += 1
+        let rehashed = try LedgerBackupService.exportJSONData(from: forged)
+        let invalid = LedgerBackupService.inspect(data: rehashed, against: original)
+        precondition(invalid.checksumVerified && !invalid.isValid)
+        for bad in [Data(data.dropLast(10)), altered, rehashed, Data("{}".utf8)] {
+            mustFail { try LedgerBackupService.restore(data: bad, into: live) }
+            precondition(live.ledgerSnapshot() == original)
+        }
+        let interrupted = CheckLedger(original, failAt: 2)
+        mustFail { try LedgerBackupService.restore(data: data, into: interrupted) }
+        precondition(interrupted.ledgerSnapshot() == original)
+        _ = try LedgerBackupService.restore(data: data, into: live)
+        precondition(live.ledgerSnapshot().accounts.first(where: { $0.id == "wx" })?.customPhotoPath == "private-avatar.jpg")
+    }
+}
+
+extension JournalChecks {
+    static func checkAssistant() throws {
+        let repo = CheckLedger()
+        let today = "2026-12-28"
+        func call(_ name: String, _ args: String = "{}") throws -> [String: JSONValue] {
+            let reply = AILedgerEngine.executeToolLocally(name: name, argumentsJSON: args,
+                                                         todayKey: today, repository: repo)
+            return try JSONDecoder().decode([String: JSONValue].self, from: Data(reply.resultJSON.utf8))
+        }
+        let expense = try call("query_spending")
+        precondition(expense["total_expense_cents"] == .int(1650) && expense["expense_count"] == .int(1))
+        precondition(expense["excluded_transfer_and_repayment_count"] == .int(2))
+        let unknown = try call("query_spending", #"{"month":"2026-11"}"#)
+        precondition(unknown["total_expense_cents"] == .null && unknown["has_records"] == .bool(false))
+        let search = try call("search_entries", #"{"keyword":"瑞幸","type":"expense","limit":1}"#)
+        precondition(search["returned"] == .int(1) && search["total_matched"] == .int(1))
+        let upcoming = try call("inspect_upcoming_recurring", #"{"days":30}"#)
+        precondition(upcoming["remaining_this_month_count"] == .int(1))
+        precondition(upcoming["upcoming_in_horizon_count"] == .int(2))
+        let draft = AILedgerEngine.executeToolLocally(name: "add_ledger_entry",
+            argumentsJSON: #"{"account_name":"wx","merchant":"瑞幸","amount_yuan":18.05}"#,
+            todayKey: today, repository: repo)
+        guard let action = draft.pendingAction else { preconditionFailure("missing AI draft") }
+        precondition(action.entry.amountCents == 1805 && action.entry.brandKey == "luckin")
+        precondition(!action.confirmed && repo.ledgerSnapshot().entries.count == 4)
+        var discarded = action
+        discarded.dismissed = true
+        mustFail { try AILedgerEngine.confirmAction(discarded, into: repo) }
+        try AILedgerEngine.confirmAction(action, into: repo)
+        try AILedgerEngine.confirmAction(action, into: repo)
+        precondition(repo.ledgerSnapshot().entries.count == 5)
+        for bad in [#"{"amount_yuan":1.005}"#, #"{"amount_yuan":-1}"#, #"{"amount_yuan":"1e3"}"#,
+                    #"{"amount_yuan":1,"account_name":"missing"}"#, #"{"amount_yuan":1,"type":"bogus"}"#,
+                    #"{"amount_yuan":1,"type":"transfer"}"#, #"{"amount_yuan":1,"business_date":"2026-02-30"}"#,
+                    #"{"amount_yuan":1,"type":"repayment","account_name":"wx","target_account_name":"wx"}"#] {
+            let response = try call("add_ledger_entry", bad)
+            precondition(response["error"] != nil)
+        }
+        for (name, args) in [("query_spending", "{"), ("query_spending", #"{"month":"2026-13"}"#),
+                             ("inspect_upcoming_recurring", #"{"days":0}"#), ("search_entries", #"{"limit":"all"}"#)] {
+            let response = try call(name, args)
+            precondition(response["error"] != nil)
+        }
+        precondition(repo.ledgerSnapshot().entries.count == 5)
+        for root in ["https://example.invalid/v1", "http://10.0.0.2", "http://172.16.1.1:8080",
+                     "http://192.168.0.2/v1", "http://127.0.0.1", "http://localhost"] {
+            let endpoint = try AILedgerEngine.resolveCompletionsURL(from: root + "/")
+            let unchanged = try AILedgerEngine.resolveCompletionsURL(from: endpoint.absoluteString)
+            precondition(endpoint == unchanged && endpoint.absoluteString == root + "/chat/completions")
+        }
+        for bad in ["http://example.invalid","http://10.evil.invalid","http://192.168.1.1.example.invalid",
+                    "http://172.32.0.1", "http://172.16.0.999", "http://192.168.0.1@evil.invalid",
+                    "ftp://localhost", "https://name@example.invalid", "https://example.invalid?x=1"] {
+            mustFail { try AILedgerEngine.resolveCompletionsURL(from: bad) }
+        }
     }
 }

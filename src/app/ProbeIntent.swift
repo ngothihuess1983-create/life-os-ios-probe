@@ -84,8 +84,7 @@ struct QuickLedgerExpenseIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
         guard amountYuan.isFinite, amountYuan > 0 else { throw JournalError.invalid }
-        let formatted = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), amountYuan)
-        guard let cents = LedgerFormat.parseCents(formatted), cents > 0 else {
+        guard let cents = LedgerText.parseCents(String(amountYuan)) else {
             throw JournalError.invalid
         }
 
@@ -97,9 +96,11 @@ struct QuickLedgerExpenseIntent: AppIntent {
             targetAccount = activeCNY.first
         } else {
             let query = trimmedAccount.lowercased()
-            targetAccount = activeCNY.first(where: {
+            let matches = activeCNY.filter {
                 $0.name.lowercased().contains(query) || $0.iconKey.lowercased() == query
-            }) ?? activeCNY.first
+            }
+            guard matches.count == 1 else { return .result(dialog: "账户名称不明确，请核对后重试") }
+            targetAccount = matches.first
         }
 
         guard let account = targetAccount else {
@@ -137,7 +138,7 @@ struct QuickLedgerExpenseIntent: AppIntent {
         _ = try ProbeStore.shared.save(.entry(priced), replacing: nil)
         notifySaved()
 
-        let amountText = LedgerFormat.money(cents)
+        let amountText = LedgerText.money(cents)
         let displayLabel = finalMerchant.isEmpty ? finalCategory : finalMerchant
         return .result(dialog: "已记入 \(account.name) · \(displayLabel) \(amountText)")
     }

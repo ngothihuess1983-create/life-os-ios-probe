@@ -15,7 +15,7 @@ core=()
 while IFS= read -r -d '' file; do
   app+=("$file")
   case "$file" in
-    src/app/Domain/*|src/app/Ledger/*) core+=("$file") ;;
+    src/app/Domain/*|src/app/Ledger/*|src/app/Import/*|src/app/AI/*|src/app/ReceiptParser.swift|src/app/SleepProbe.swift) core+=("$file") ;;
   esac
 done < <(find src/app -type f -name '*.swift' -print0)
 shared=()
@@ -34,8 +34,9 @@ parse LIFEOS_BASE_TARGET "${app[@]}" "${shared[@]}"
 parse LIFEOS_FULL_TARGET "${app[@]}" "${shared[@]}"
 parse LIFEOS_WIDGET_TARGET "${widget[@]}" "${shared[@]}"
 xcrun --sdk iphoneos metal -mios-version-min=18.0 -c src/app/Stock.metal -o build/preflight/Stock.air
+xcrun --sdk iphoneos metallib build/preflight/Stock.air -o build/preflight/Stock.metallib
 xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
   -target "$(uname -m)-apple-macos15.0" \
-  src/shared/Day.swift src/shared/SyncModels.swift src/app/Journal.swift src/app/ReceiptParser.swift "${core[@]}" scripts/JournalChecks.swift \
+  src/shared/Day.swift src/shared/SyncModels.swift src/app/Journal.swift "${core[@]}" scripts/JournalChecks.swift \
   -o build/preflight/journal-checks
 build/preflight/journal-checks

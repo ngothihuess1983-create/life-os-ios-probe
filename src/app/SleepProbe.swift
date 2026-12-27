@@ -1,15 +1,80 @@
 import Foundation
+// Sweep interval boundaries once. Specific stages supersede broad phone samples.
+// Overlapping conflicting stages contribute to total sleep but have no invented stage.
+enum SleepTimeline {
+    enum Stage: Hashable, Sendable { case unspecified, deep, core, rem, awake }
+    typealias Segment = (start: Date, end: Date, stage: Stage)
+
+    struct Result: Sendable {
+        let totalMinutes: Int
+        let deepMinutes: Int?
+        let coreMinutes: Int?
+        let remMinutes: Int?
+        let awakeMinutes: Int?
+        let bedtime: Date
+        let wakeTime: Date
+    }
+
+    static func summarize(_ segments: [Segment], from start: Date, to end: Date) -> Result? {
+        var events: [(time: Date, stage: Stage, delta: Int)] = []
+        for item in segments {
+            let lo = max(start, item.start)
+            let hi = min(end, item.end)
+            guard hi > lo else { continue }
+            events.append((lo, item.stage, 1))
+            events.append((hi, item.stage, -1))
+        }
+        var active: [Stage: Int] = [:]
+        var seconds: [Stage: TimeInterval] = [:]
+        var total: TimeInterval = 0
+        var pendingAwake: TimeInterval = 0
+        var bedtime: Date?
+        var wakeTime: Date?
+        var cursor = start
+        for event in events.sorted(by: { $0.time < $1.time }) {
+            let duration = event.time.timeIntervalSince(cursor)
+            if duration > 0 {
+                let stages = [Stage.deep, .core, .rem].filter { active[$0, default: 0] > 0 }
+                if active[.awake, default: 0] > 0 {
+                    if bedtime != nil { pendingAwake += duration }
+                } else if !stages.isEmpty || active[.unspecified, default: 0] > 0 {
+                    if bedtime == nil { bedtime = cursor }
+                    wakeTime = event.time
+                    seconds[.awake, default: 0] += pendingAwake
+                    pendingAwake = 0
+                    total += duration
+                    if stages.count == 1 { seconds[stages[0], default: 0] += duration }
+                }
+            }
+            active[event.stage, default: 0] += event.delta
+            cursor = event.time
+        }
+        func minutes(_ value: TimeInterval?) -> Int? {
+            guard let value, let result = Int(exactly: (value / 60).rounded()), result > 0 else { return nil }
+            return result
+        }
+        guard let bedtime, let wakeTime, let totalMinutes = minutes(total) else { return nil }
+        return Result(totalMinutes: totalMinutes, deepMinutes: minutes(seconds[.deep]),
+                      coreMinutes: minutes(seconds[.core]), remMinutes: minutes(seconds[.rem]),
+                      awakeMinutes: minutes(seconds[.awake]), bedtime: bedtime, wakeTime: wakeTime)
+    }
+}
+
 #if LIFEOS_FULL_TARGET && canImport(HealthKit)
 import HealthKit
 
-private struct HealthKitSleepMetrics: Sendable {
-    let totalMinutes: Int
-    let deepMinutes: Int?
-    let coreMinutes: Int?
-    let remMinutes: Int?
-    let awakeMinutes: Int?
-    let bedtime: String?
-    let wakeTime: String?
+private enum HealthMeasure: Sendable {
+    case count, kilocalorie, minute, meter, bpm
+
+    var unit: HKUnit {
+        switch self {
+        case .count: .count()
+        case .kilocalorie: .kilocalorie()
+        case .minute: .minute()
+        case .meter: .meter()
+        case .bpm: HKUnit.count().unitDivided(by: .minute())
+        }
+    }
 }
 
 private struct HealthKitActivityMetrics: Sendable {
@@ -50,39 +115,6 @@ enum HealthReader {
         return String(format: "%02ld:%02ld", hour, minute)
     }
 
-    // Merges concurrent Watch/iPhone intervals clamped to [windowStart, windowEnd] and returns total seconds.
-    private static func mergedDuration(
-        _ rawIntervals: [(Date, Date)],
-        clampedTo windowStart: Date,
-        end windowEnd: Date
-    ) -> TimeInterval {
-        let clipped = rawIntervals.compactMap { pair -> (Date, Date)? in
-            let s = max(pair.0, windowStart)
-            let e = min(pair.1, windowEnd)
-            return e > s ? (s, e) : nil
-        }.sorted { lhs, rhs in
-            if lhs.0 != rhs.0 { return lhs.0 < rhs.0 }
-            return lhs.1 < rhs.1
-        }
-        guard !clipped.isEmpty else { return 0 }
-        var cursor = clipped[0].0
-        var total = 0.0
-        for (start, end) in clipped {
-            let effectiveStart = max(cursor, start)
-            if end > effectiveStart {
-                total += end.timeIntervalSince(effectiveStart)
-                cursor = end
-            }
-        }
-        return total
-    }
-
-    private static func roundedMinutes(_ seconds: TimeInterval) -> Int? {
-        guard seconds > 0 else { return nil }
-        let mins = Int((seconds / 60.0).rounded())
-        return mins > 0 ? mins : nil
-    }
-
     // Sleep is attributed to the wake date (18:00 previous day through now).
     // Merges overlapping Watch/iPhone samples and computes Watch stage breakdowns + bedtime/wake_time.
     private static func readSleep(
@@ -91,9 +123,8 @@ enum HealthReader {
         from start: Date,
         to end: Date,
         allowNotDetermined: Bool
-    ) async throws -> HealthKitSleepMetrics? {
+    ) async throws -> SleepTimeline.Result? {
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: [])
-        let calendar = Day.calendar()
         return try await withCheckedThrowingContinuation { continuation in
             let query = HKSampleQuery(
                 sampleType: type,
@@ -110,75 +141,20 @@ enum HealthReader {
                     return
                 }
 
-                let rawSamples = (samples as? [HKCategorySample] ?? [])
-                    .filter { $0.endDate > start && $0.startDate < end && $0.endDate <= end }
-
-                let deepRaw = HKCategoryValueSleepAnalysis.asleepDeep.rawValue
-                let coreRaw = HKCategoryValueSleepAnalysis.asleepCore.rawValue
-                let remRaw = HKCategoryValueSleepAnalysis.asleepREM.rawValue
-                let unspecifiedRaw = HKCategoryValueSleepAnalysis.asleepUnspecified.rawValue
-                let awakeRaw = HKCategoryValueSleepAnalysis.awake.rawValue
-                let asleepSet: Set<Int> = [unspecifiedRaw, coreRaw, deepRaw, remRaw]
-
-                var allAsleep: [(Date, Date)] = []
-                var deepIntervals: [(Date, Date)] = []
-                var coreIntervals: [(Date, Date)] = []
-                var remIntervals: [(Date, Date)] = []
-                var awakeIntervals: [(Date, Date)] = []
-
-                for sample in rawSamples {
-                    let pair = (sample.startDate, sample.endDate)
-                    if asleepSet.contains(sample.value) {
-                        allAsleep.append(pair)
-                    }
+                let segments = (samples as? [HKCategorySample] ?? []).compactMap { sample -> SleepTimeline.Segment? in
+                    guard sample.endDate <= end else { return nil }
+                    let stage: SleepTimeline.Stage
                     switch sample.value {
-                    case deepRaw: deepIntervals.append(pair)
-                    case coreRaw: coreIntervals.append(pair)
-                    case remRaw: remIntervals.append(pair)
-                    case awakeRaw: awakeIntervals.append(pair)
-                    default: break
+                    case HKCategoryValueSleepAnalysis.asleepDeep.rawValue: stage = .deep
+                    case HKCategoryValueSleepAnalysis.asleepCore.rawValue: stage = .core
+                    case HKCategoryValueSleepAnalysis.asleepREM.rawValue: stage = .rem
+                    case HKCategoryValueSleepAnalysis.asleepUnspecified.rawValue: stage = .unspecified
+                    case HKCategoryValueSleepAnalysis.awake.rawValue: stage = .awake
+                    default: return nil
                     }
+                    return (sample.startDate, sample.endDate, stage)
                 }
-
-                let totalSeconds = Self.mergedDuration(allAsleep, clampedTo: start, end: end)
-                guard let totalMinutes = Self.roundedMinutes(totalSeconds) else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-
-                let clippedAsleep = allAsleep.compactMap { pair -> (Date, Date)? in
-                    let s = max(pair.0, start)
-                    let e = min(pair.1, end)
-                    return e > s ? (s, e) : nil
-                }
-                let earliestStart = clippedAsleep.map(\.0).min()
-                let latestEnd = clippedAsleep.map(\.1).max()
-
-                let deepMinutes = Self.roundedMinutes(Self.mergedDuration(deepIntervals, clampedTo: start, end: end))
-                let coreMinutes = Self.roundedMinutes(Self.mergedDuration(coreIntervals, clampedTo: start, end: end))
-                let remMinutes = Self.roundedMinutes(Self.mergedDuration(remIntervals, clampedTo: start, end: end))
-
-                let awakeMinutes: Int?
-                if let spanStart = earliestStart, let spanEnd = latestEnd, spanEnd > spanStart {
-                    awakeMinutes = Self.roundedMinutes(
-                        Self.mergedDuration(awakeIntervals, clampedTo: spanStart, end: spanEnd)
-                    )
-                } else {
-                    awakeMinutes = nil
-                }
-
-                let bedtime = earliestStart.map { Self.formatClock($0, calendar: calendar) }
-                let wakeTime = latestEnd.map { Self.formatClock($0, calendar: calendar) }
-
-                continuation.resume(returning: HealthKitSleepMetrics(
-                    totalMinutes: totalMinutes,
-                    deepMinutes: deepMinutes,
-                    coreMinutes: coreMinutes,
-                    remMinutes: remMinutes,
-                    awakeMinutes: awakeMinutes,
-                    bedtime: bedtime,
-                    wakeTime: wakeTime
-                ))
+                continuation.resume(returning: SleepTimeline.summarize(segments, from: start, to: end))
             }
             hkStore.execute(query)
         }
@@ -187,7 +163,7 @@ enum HealthReader {
     private static func readCumulativeSum(
         _ hkStore: HKHealthStore,
         type: HKQuantityType,
-        unit: HKUnit,
+        unit: HealthMeasure,
         from start: Date,
         to end: Date,
         allowNotDetermined: Bool
@@ -207,8 +183,8 @@ enum HealthReader {
                     }
                     return
                 }
-                let value = stats?.sumQuantity()?.doubleValue(for: unit)
-                continuation.resume(returning: value.flatMap { Int(exactly: $0.rounded()) })
+                let value = stats?.sumQuantity()?.doubleValue(for: unit.unit)
+                continuation.resume(returning: value.flatMap { $0 >= 0 ? Int(exactly: $0.rounded()) : nil })
             }
             hkStore.execute(query)
         }
@@ -217,7 +193,6 @@ enum HealthReader {
     private static func readStandHours(
         _ hkStore: HKHealthStore,
         hourType: HKCategoryType?,
-        timeType: HKQuantityType?,
         from start: Date,
         to end: Date,
         allowNotDetermined: Bool
@@ -242,38 +217,27 @@ enum HealthReader {
                     }
                     let stoodValue = HKCategoryValueAppleStandHour.stood.rawValue
                     let categorySamples = samples as? [HKCategorySample] ?? []
-                    var stoodHourSlots = Set<Int>()
+                    var stoodHourSlots = Set<Date>()
                     for sample in categorySamples where sample.value == stoodValue {
-                        let hourSlot = calendar.component(.hour, from: sample.startDate)
-                        stoodHourSlots.insert(hourSlot)
+                        if let hour = calendar.dateInterval(of: .hour, for: sample.startDate) {
+                            stoodHourSlots.insert(hour.start)
+                        }
                     }
-                    continuation.resume(returning: stoodHourSlots.isEmpty ? nil : stoodHourSlots.count)
+                    continuation.resume(returning: categorySamples.isEmpty ? nil : stoodHourSlots.count)
                 }
                 hkStore.execute(query)
             }
             if let counted { return counted }
         }
 
-        if let timeType {
-            if let standMinutes = try await readCumulativeSum(
-                hkStore,
-                type: timeType,
-                unit: .minute(),
-                from: start,
-                to: end,
-                allowNotDetermined: allowNotDetermined
-            ), standMinutes > 0 {
-                // Only convert stand time to hours when Watch stand-hour category samples are unavailable.
-                return max(1, standMinutes / 60)
-            }
-        }
+        // Stand-time minutes do not tell us the number of distinct stood hours.
         return nil
     }
 
     private static func readLatestQuantity(
         _ hkStore: HKHealthStore,
         type: HKQuantityType,
-        unit: HKUnit,
+        unit: HealthMeasure,
         from start: Date,
         to end: Date,
         allowNotDetermined: Bool
@@ -299,8 +263,8 @@ enum HealthReader {
                     continuation.resume(returning: nil)
                     return
                 }
-                let value = latest.quantity.doubleValue(for: unit)
-                continuation.resume(returning: Int(exactly: value.rounded()))
+                let value = latest.quantity.doubleValue(for: unit.unit)
+                continuation.resume(returning: value > 0 ? Int(exactly: value.rounded()) : nil)
             }
             hkStore.execute(query)
         }
@@ -313,13 +277,12 @@ enum HealthReader {
         allowNotDetermined: Bool,
         failures: inout [String]
     ) async -> HealthKitActivityMetrics {
-        let bpmUnit = HKUnit.count().unitDivided(by: .minute())
 
         var stepsVal: Int?
         if let type = HKObjectType.quantityType(forIdentifier: .stepCount) {
             do {
                 stepsVal = try await readCumulativeSum(
-                    hkStore, type: type, unit: .count(), from: midnight, to: now,
+                    hkStore, type: type, unit: .count, from: midnight, to: now,
                     allowNotDetermined: allowNotDetermined
                 )
             } catch { failures.append(error.localizedDescription) }
@@ -329,7 +292,7 @@ enum HealthReader {
         if let type = HKObjectType.quantityType(forIdentifier: .activeEnergyBurned) {
             do {
                 energyVal = try await readCumulativeSum(
-                    hkStore, type: type, unit: .kilocalorie(), from: midnight, to: now,
+                    hkStore, type: type, unit: .kilocalorie, from: midnight, to: now,
                     allowNotDetermined: allowNotDetermined
                 )
             } catch { failures.append(error.localizedDescription) }
@@ -339,7 +302,7 @@ enum HealthReader {
         if let type = HKObjectType.quantityType(forIdentifier: .appleExerciseTime) {
             do {
                 exerciseVal = try await readCumulativeSum(
-                    hkStore, type: type, unit: .minute(), from: midnight, to: now,
+                    hkStore, type: type, unit: .minute, from: midnight, to: now,
                     allowNotDetermined: allowNotDetermined
                 )
             } catch { failures.append(error.localizedDescription) }
@@ -350,7 +313,6 @@ enum HealthReader {
             standVal = try await readStandHours(
                 hkStore,
                 hourType: HKObjectType.categoryType(forIdentifier: .appleStandHour),
-                timeType: HKObjectType.quantityType(forIdentifier: .appleStandTime),
                 from: midnight,
                 to: now,
                 allowNotDetermined: allowNotDetermined
@@ -361,7 +323,7 @@ enum HealthReader {
         if let type = HKObjectType.quantityType(forIdentifier: .distanceWalkingRunning) {
             do {
                 distanceVal = try await readCumulativeSum(
-                    hkStore, type: type, unit: .meter(), from: midnight, to: now,
+                    hkStore, type: type, unit: .meter, from: midnight, to: now,
                     allowNotDetermined: allowNotDetermined
                 )
             } catch { failures.append(error.localizedDescription) }
@@ -371,7 +333,7 @@ enum HealthReader {
         if let type = HKObjectType.quantityType(forIdentifier: .restingHeartRate) {
             do {
                 restingHRVal = try await readLatestQuantity(
-                    hkStore, type: type, unit: bpmUnit, from: midnight, to: now,
+                    hkStore, type: type, unit: .bpm, from: midnight, to: now,
                     allowNotDetermined: allowNotDetermined
                 )
             } catch { failures.append(error.localizedDescription) }
@@ -381,7 +343,7 @@ enum HealthReader {
         if let type = HKObjectType.quantityType(forIdentifier: .heartRate) {
             do {
                 latestHRVal = try await readLatestQuantity(
-                    hkStore, type: type, unit: bpmUnit, from: midnight, to: now,
+                    hkStore, type: type, unit: .bpm, from: midnight, to: now,
                     allowNotDetermined: allowNotDetermined
                 )
             } catch { failures.append(error.localizedDescription) }
@@ -405,7 +367,6 @@ enum HealthReader {
             HKObjectType.quantityType(forIdentifier: .activeEnergyBurned),
             HKObjectType.quantityType(forIdentifier: .appleExerciseTime),
             HKObjectType.categoryType(forIdentifier: .appleStandHour),
-            HKObjectType.quantityType(forIdentifier: .appleStandTime),
             HKObjectType.quantityType(forIdentifier: .distanceWalkingRunning),
             HKObjectType.quantityType(forIdentifier: .restingHeartRate),
             HKObjectType.quantityType(forIdentifier: .heartRate)
@@ -434,6 +395,7 @@ enum HealthReader {
         let calendar = Day.calendar()
         let midnight = calendar.startOfDay(for: now)
         let sleepWindowStart = calendar.date(byAdding: .hour, value: -6, to: midnight) ?? midnight
+        let evening = calendar.date(bySettingHour: 18, minute: 0, second: 0, of: now) ?? now
         let allowNotDetermined = !authorize
 
         var failures = [String]()
@@ -445,17 +407,17 @@ enum HealthReader {
                 hkStore,
                 type: sleepType,
                 from: sleepWindowStart,
-                to: now,
+                to: min(evening, now),
                 allowNotDetermined: allowNotDetermined
-            ) {
+            ), sleepMetrics.wakeTime >= midnight {
                 let sleepFields: [String: JSONValue] = [
                     "minutes": .number(sleepMetrics.totalMinutes),
                     "deep_minutes": .number(sleepMetrics.deepMinutes),
                     "core_minutes": .number(sleepMetrics.coreMinutes),
                     "rem_minutes": .number(sleepMetrics.remMinutes),
                     "awake_minutes": .number(sleepMetrics.awakeMinutes),
-                    "bedtime": sleepMetrics.bedtime.map { .string($0) } ?? .null,
-                    "wake_time": sleepMetrics.wakeTime.map { .string($0) } ?? .null,
+                    "bedtime": .string(formatClock(sleepMetrics.bedtime, calendar: calendar)),
+                    "wake_time": .string(formatClock(sleepMetrics.wakeTime, calendar: calendar)),
                     "source": .string("healthkit")
                 ]
                 do {

@@ -564,8 +564,10 @@ test('apple-check.sh locks macOS 15 target for Int128, keeps LF line endings and
         assert(script.includes("find src/app -type f -name '*.swift' -print0"));
         assert(script.includes('src/app/Domain/*|src/app/Ledger/*'));
         assert(script.includes('xcrun --sdk iphoneos metal -mios-version-min=18.0 -c src/app/Stock.metal'));
+        assert(script.includes('xcrun --sdk iphoneos metallib build/preflight/Stock.air'));
     }
     checkScript(raw);
+    assert.throws(() => checkScript(raw.replace("iphoneos metallib", "missing")));
     assert.throws(() => checkScript(raw.replace('-target "$(uname -m)-apple-macos15.0"', '')));
     assert.throws(() => checkScript(raw.replaceAll('\n', '\r\n')));
     assert.throws(() => checkScript(raw.replace("find src/app -type f -name '*.swift' -print0", 'src/app/*.swift')));
@@ -583,17 +585,147 @@ test('M4 skyPool Metal shader preserves legacy kernels, covers all 9 weather mod
         assert(source.includes('[[ stitchable ]] half4 skyPool(float2 p, SwiftUI::Layer layer, float2 size, float2 touch, float rippleT, float time, float weatherCode, float darkMode)'));
         assert(source.includes('if (!rippleActive && !weatherActive)'));
         assert(source.includes('return layer.sample(p);'));
-        for (let m = 0; m <= 7; m++) {
+        const kinds = ['clearDay','clearNight','partlyCloudy','overcast','fog','lightRain','heavyRain','thunderstorm','snow'];
+        const weather = read('src/app/Weather/WeatherService.swift');
+        const effects = ['sunGlow','moonReflection','skyFbm','skyFbm','skyFbm','skyRainStreaks','skySurfaceRipples','flashPulse','skySnowLayer'];
+        const branches = stripped.split(/\bmode == \d+\) \{/);
+        assert.equal(branches.length, 10);
+        for (let m = 0; m <= 8; m++) {
+            assert(weather.includes('case .' + kinds[m] + ': ' + m));
+            assert(branches[m+1].includes(effects[m]), kinds[m]);
             assert(source.includes(`mode == ${m}`), `missing weather branch mode == ${m}`);
         }
-        assert(source.includes('// 8: snow'));
+        for (const [, a, b] of stripped.matchAll(/smoothstep\((-?[\d.]+),\s*(-?[\d.]+),/g)) {
+            assert(Number(a) < Number(b), 'undefined smoothstep interval');
+        }
+        assert(stripped.includes('weatherCode >= 0.0 && weatherCode <= 8.0 && weatherCode == floor(weatherCode)'));
+        assert(stripped.includes('size.x <= 1.0 || size.y <= 1.0'));
+        assert(stripped.includes('fmod(max(time, 0.0), 3600.0)'));
+        assert(stripped.includes('totalDisp *= (3.8 / dispLen)'));
+        assert(stripped.includes('totalDisp *= (3.8 / dLen)'));
+        assert(stripped.includes('clamp(rgb, half3(0.0), half3(base.a)), base.a'));
+        assert(read('src/app/PoolCalendar.swift').includes('maxSampleOffset: CGSize(width: 4, height: 4)'));
+        assert(!/\b(?:float|float2|float3)\s+(?:local|constant|device|thread|kernel|fragment|vertex)\b/.test(stripped));
         assert(source.includes('half3(base.a)'));
         assert(source.includes('if (dispLen > 3.8)'));
     }
     checkSkyPool(metal);
+    for (const token of ['mode == 8', 'totalDisp *= (3.8 / dispLen)', 'half3(base.a)', 'size.y <= 1.0']) {
+        assert.throws(() => checkSkyPool(metal.replaceAll(token, 'broken')));
+    }
+    assert.throws(() => checkSkyPool(metal.replace('smoothstep(0.0, 0.95,', 'smoothstep(0.95, 0.0,')));
     assert.throws(() => checkSkyPool(metal.replace('skyPool(', 'skyRenamed(')));
     assert.throws(() => checkSkyPool(metal.replace('[[ stitchable ]] half4 pool(', 'half4 pool(')));
     assert.throws(() => checkSkyPool(metal.replace('if (!rippleActive && !weatherActive)', 'if (false)')));
     assert.throws(() => checkSkyPool(metal.replace('mode == 7', 'mode == 99')));
     assert.throws(() => checkSkyPool(metal + '\nfloat bad(double x) { return vec2(x).x; }\n'));
+});
+
+const journalChecks = read('scripts/JournalChecks.swift');
+const ocr = read('src/app/ReceiptParser.swift');
+const csv = read('src/app/Import/BillCSVImporter.swift');
+const backup = read('src/app/Import/LedgerBackupService.swift');
+const ai = read('src/app/AI/AILedgerEngine.swift');
+
+function requireWithMutations(source, tokens) {
+    function verify(code) {
+        for (const token of tokens) assert(code.includes(token), token);
+    }
+    verify(source);
+    for (const token of tokens) assert.throws(() => verify(source.replaceAll(token, 'broken')));
+}
+
+test('macOS journal-checks includes live engines without views, the app database or test bypass', () => {
+    const script = read('scripts/apple-check.sh');
+    const core = [ocr, csv, backup, ai, ...swift.filter(p => p.includes('/Ledger/')).map(read)].join('\n');
+    function verify(sh, source) {
+        assert(!/\b(?:LedgerFormat|ProbeStore|SwiftUI|UIKit|GRDB)\b/.test(source.replace(/^\s*\/\/.*$/gm, '')));
+        const paths = sh.match(/(src\/app\/Domain\/\*.*)\) core\+=/)?.[1].split('|');
+        for (const part of ['Domain/*','Ledger/*','AI/*','Import/*','ReceiptParser.swift','SleepProbe.swift']) {
+            assert(paths.includes('src/app/' + part), part);
+        }
+        assert.match(sh, /"\$\{core\[@\]\}" scripts\/JournalChecks.swift/);
+        assert.match(sh, /\nbuild\/preflight\/journal-checks\s*$/);
+    }
+    verify(script, core);
+    assert.throws(() => verify(script.replace('src/app/AI/*',''), core));
+    assert.throws(() => verify(script, core + '\nimport UIKit'));
+    requireWithMutations(journalChecks,['try checkCaptureAndHealth()','try checkCSV()','try checkBackup()','try checkAssistant()']);
+    assert.doesNotMatch(journalChecks, /\b(?:AIKeychainStore|URLSession|ProbeStore)\b/);
+});
+
+test('M2 receipt and screen time patterns, confidence gates and atomic v3 capture', () => {
+    function verify(source) {
+        const labels = source.match(/explicitPaidLabels: \[String\] = \[([\s\S]*?)\]/)[1];
+        const paid = [...labels.matchAll(/"([^"]+)"/g)].map(m => m[1]).join('|');
+        const regex = new RegExp(source.match(/let pattern = #"(.*?)"#/)[1].replace('\\#(paid)', paid), 'i');
+        for (const [text, amount] of [['实付 1,234.50','1,234.50'], ['实际支付16.5','16.5'], ['付款金额 8','8']]) {
+            assert.equal(regex.exec(text)?.[1], amount);
+        }
+        assert(!regex.test('实付 ¥1.234'));
+        const time = new RegExp(JSON.parse(source.match(/let pattern = ("[^\n]*小时[^\n]*")/)[1]), 'i');
+        assert.deepEqual(time.exec('Bilibili 2小时15分钟').slice(1,3), ['2','15']);
+        assert.equal(time.exec('League 35分钟')[3], '35');
+    }
+    verify(ocr);
+    assert.throws(() => verify(ocr.replaceAll('实付','错标')));
+    requireWithMutations(ocr,['划线价','优惠','退款','calibrated < 0.72','refundOrIncome || ambiguous',
+                              'uniqueTotals.count > 1','totalMinutes == nil','appMinutesMap','uncertainSummary || inconsistent']);
+    requireWithMutations(read('src/app/Capture.swift'),['ProbeStore.shared.saveCapture(priced, draft: claim)','fields["top_apps"]']);
+    requireWithMutations(store,['payload: fields, capture: draft, ledgerChange: change','guard time >= last']);
+    requireWithMutations(read('src/app/ProbeIntent.swift'), ['Day.allowsYesterday(now)', '(1...1440).contains(minutes)',
+        'LedgerText.parseCents(String(amountYuan))', 'guard matches.count == 1', 'catch JournalError.duplicate']);
+    const health = read('src/app/SleepProbe.swift');
+    requireWithMutations(health,['deep_minutes','core_minutes','rem_minutes','awake_minutes','bedtime','wake_time',
+        'steps','exercise_minutes','active_kcal','stand_hours','distance_meters','latest_hr','resting_hr'].map(k => '"'+k+'"'));
+    assert(!health.includes('standMinutes / 60'));
+});
+
+test('M3 CSV cross-encoding fixture, transaction and fallback identities, integer bounds', () => {
+    const base64 = journalChecks.match(/let gb = Data\(base64Encoded: "([^"]+)"/)[1];
+    const bytes = Buffer.from(base64, 'base64');
+    const decoded = new TextDecoder('gb18030', {fatal:true}).decode(bytes);
+    assert(decoded.includes('交易时间,交易分类') && decoded.includes('瑞幸咖啡,支出,16.50'));
+    assert.throws(() => new TextDecoder('utf8', {fatal:true}).decode(bytes));
+    const decimal = read('src/app/Ledger/LedgerText.swift').match(/range\(of: #"(.*?)"#/)[1];
+    const amount = new RegExp(decimal.replace('\\z', '$'));
+    for (const s of ['0.01','1,234.5','90071992547409.91']) assert(amount.test(s));
+    for (const s of ['1e3','2.001','1,,3','1,00','-1','1234567890123456']) assert(!amount.test(s));
+    requireWithMutations(csv,['bytes.starts(with: [0xEF, 0xBB, 0xBF])','GB_18030_2000','|tx|','|row|',
+        'existingEntryIds.contains(entryId) || seenInFileIds.contains(entryId)',
+        'existingIds.contains(row.id)','guard !inQuotes','isRepay ? .repayment : .transfer',
+        'try LedgerEngine.add(totalExpenseCents']);
+});
+
+test('M3 SHA-256, single restore transaction and SQLite rollback on a late broken entry', () => {
+    requireWithMutations(backup,['SHA256.hash(data: data)','checksumVerified = actualHash == envelope.checksumSHA256.lowercased()',
+        'guard report.checksumVerified','guard report.isValid','try atomic.applyRestore','values.isExcludedFromBackup = true']);
+    assert(!backup.includes('repository.save('));
+    assert.match(store, /func applyRestore[^{]+\{\s*try dbPool.write \{ db in\s*guard try Self.snapshot\(db\) == expected[\s\S]*try insertLocalEvent\(db,/);
+    const db = migrated();
+    const {add, events} = stream();
+    add('accounts',account('a',400));
+    add('accounts',account('a',500));
+    add('ledger_entries',entry('invalid','expense',-10));
+    projectEvent(db, events[0]);
+    const snapshot = () => ['accounts','events','ledger_entries','sync_cursors'].map(t=>db.prepare('SELECT * FROM '+t).all());
+    const before = snapshot();
+    db.exec('BEGIN');
+    projectEvent(db, events[1]);
+    assert.throws(() => projectEvent(db, events[2]), /constraint/i);
+    db.exec('ROLLBACK');
+    assert.deepEqual(snapshot(),before);
+    db.close();
+});
+
+test('M3 all four AI tools match local handlers and block unsafe endpoints and silent writes', () => {
+    for (const tool of ['query_spending','search_entries','add_ledger_entry','inspect_upcoming_recurring']) {
+        requireWithMutations(ai,['name: "' + tool + '"','case "' + tool + '":']);
+        assert(journalChecks.includes('"' + tool + '"'));
+    }
+    assert.match(ai, /willPerformHTTPRedirection[^{]+\{\s*nil\s*\}/);
+    requireWithMutations(ai,['LedgerEngine.spending(snapshot.entries)','try LedgerEngine.totals(expenses)',
+        'delegate: AINoRedirect()', 'octets.count == 4','(16...31).contains(octets[1])','parsed.user == nil',
+        'scheme == "http" && !isPrivateLANHost(host)','autoCommitConfirmed: false',
+        'guard !action.dismissed','priced == action.entry']);
 });

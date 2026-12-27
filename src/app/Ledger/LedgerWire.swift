@@ -49,10 +49,14 @@ extension LedgerChange {
         switch kind {
         case "ledger.account":
             data.removeValue(forKey: "custom_photo_path")
-            return .account(try read(LedgerAccount.self))
+            var account = try read(LedgerAccount.self)
+            account.customPhotoPath = nil
+            guard !account.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw LedgerError.invalid }
+            return .account(account)
         case "ledger.entry", "record.void":
             let entry = try read(LedgerEntry.self)
             guard entry.voided == (kind == "record.void") else { throw LedgerError.invalid }
+            try LedgerEngine.validateUnlinked(entry)
             return .entry(entry)
         case "ledger.recurring":
             guard let cadence = data["cadence"]?.stringValue else { throw LedgerError.invalid }
@@ -61,16 +65,26 @@ extension LedgerChange {
             let rule = try read(RecurringRule.self)
             try LedgerEngine.validate(rule)
             return .recurring(rule)
-        case "ledger.fx": return .rate(try read(FXRate.self))
+        case "ledger.fx":
+            let fx = try read(FXRate.self)
+            guard fx.rateToCnyMicros > 0, fx.currency != .CNY || fx.rateToCnyMicros == LedgerEngine.scale,
+                  !fx.source.isEmpty, SyncDateCodec.parseUTCISO8601(fx.updatedAt) != nil else { throw LedgerError.invalid }
+            return .rate(fx)
         default: throw LedgerError.invalid
         }
     }
 
-    func validate(in book: LedgerSnapshot) throws {
+    func validateEnvelope() throws {
+        guard SyncEvent.validID(entityId),
+              try JSONValue.object(payload()).validNumberAndDepth(1) else { throw LedgerError.invalid }
+    }
+
+    func validate(in book: LedgerSnapshot, restoringHistory: Bool = false) throws {
+        try validateEnvelope()
         var updated = book
         switch self {
         case .account(let a):
-            guard SyncEvent.validID(a.id), !a.name.isEmpty,
+            guard SyncEvent.validID(a.id), !a.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !book.accounts.contains(where: { $0.id == a.id && $0.currency != a.currency })
             else { throw LedgerError.invalid }
             updated.accounts.removeAll { $0.id == a.id }
@@ -79,6 +93,10 @@ extension LedgerChange {
             guard SyncEvent.validID(e.id) else { throw LedgerError.invalid }
             try LedgerEngine.validate(e, accounts: book.accounts)
             let old = book.entries.first(where: { $0.id == e.id })
+            if old == nil && !restoringHistory {
+                guard !book.accounts.contains(where: { $0.archived && ($0.id == e.accountId || $0.id == e.targetAccountId) })
+                else { throw LedgerError.invalid }
+            }
             if let old {
                 guard !old.voided else { throw LedgerError.invalid }
                 if e.voided {
@@ -94,7 +112,8 @@ extension LedgerChange {
                 let posted = old?.recurringRuleId == id && old?.type == e.type
                 guard posted || book.rules.contains(where: {
                     $0.id == id && $0.accountId == e.accountId && $0.direction.rawValue == e.type.rawValue
-                }), !updated.entries.contains(where: {
+                }) || (restoringHistory && (e.type == .expense || e.type == .income)
+                       && book.rules.contains(where: { $0.id == id })), !updated.entries.contains(where: {
                     !$0.voided && $0.recurringRuleId == id && $0.businessDate == e.businessDate
                 }) else { throw LedgerError.invalid }
             }

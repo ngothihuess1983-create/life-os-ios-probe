@@ -56,7 +56,7 @@ private struct ReceiptScreenCandidate: Sendable {
 }
 
 enum ReceiptParser {
-    // Kept 100% Foundation-only (compiled inside standalone macOS journal-checks without UIKit/SwiftUI).
+    // Foundation-only, shared with the standalone macOS journal-checks executable.
     // brandKey and category values align with the app's merchant and category catalog.
     private static let merchantBrandRules: [ReceiptBrandRule] = [
         ReceiptBrandRule(brandKey: "jddelivery", displayName: "京东外卖", category: "外卖", keywords: ["京东外卖", "京东秒送", "秒送", "达达"]),
@@ -107,13 +107,13 @@ enum ReceiptParser {
     ]
 
     private static let discountExclusions: [String] = [
-        "原价", "门市价", "划线价", "优惠", "已省", "立减", "满减", "抵扣",
+        "原价", "门市价", "划线价", "划价", "划掉", "划去", "市场价", "余额:", "可用余额", "账户余额", "券前价", "优惠前", "折前价", "~~", "优惠", "已省", "立减", "满减", "抵扣",
         "红包", "代金券", "折扣", "积分抵", "立省", "共减", "减免", "卡券", "免配送", "已优惠"
     ]
 
     private static let explicitPaidLabels: [String] = [
         "实付金额", "实际支付", "实付款", "实付", "支付金额", "付款金额",
-        "消费金额", "本次支付", "合计", "总计", "应付金额", "总价"
+        "消费金额", "本次支付", "实际付款", "已支付"
     ]
 
     private static let merchantHeaderLabels: [String] = [
@@ -175,18 +175,19 @@ enum ReceiptParser {
 
     private static func detectRefundOrIncome(_ lines: [String]) -> Bool {
         for raw in lines {
-            let line = raw
+            let line = raw.replacingOccurrences(of: " ", with: "")
             // Strip safe receipt labels that mention "收款方" (payee) or UI button "申请退款".
             let sanitized = line
                 .replacingOccurrences(of: "收款方", with: "")
                 .replacingOccurrences(of: "收款商户", with: "")
                 .replacingOccurrences(of: "收款人", with: "")
                 .replacingOccurrences(of: "申请退款", with: "")
+                .replacingOccurrences(of: "退款规则", with: "")
                 .replacingOccurrences(of: "退款说明", with: "")
                 .replacingOccurrences(of: "退款政策", with: "")
                 .replacingOccurrences(of: "联系收款", with: "")
             if sanitized.range(
-                of: "退款成功|已退款|全额退款|部分退款|退款金额|退款到账|退还|收到付款|收款成功|已收钱|已收款|收到转账|转入成功|退款|收款|收入",
+                of: "退款成功|已退款|全额退款|部分退款|退款金额|退款到账|退还|收到付款|收款成功|已收钱|已收款|收到转账|转入成功|退款|收款|收入|退回|转账|还款|已撤销|交易关闭|支付失败|待付款|待支付|^\\+\\s*[¥￥0-9]",
                 options: .regularExpression
             ) != nil {
                 return true
@@ -195,100 +196,51 @@ enum ReceiptParser {
         return false
     }
 
-    private static func parseMatchedCents(unitsText: String, fracText: String) -> Int64? {
-        let cleanUnits = unitsText.replacingOccurrences(of: ",", with: "")
-        guard let units = Int64(cleanUnits), units >= 0, units <= 99_999_999 else { return nil }
-        let paddedFrac = String((fracText + "00").prefix(2))
-        guard let frac = Int64(paddedFrac) else { return nil }
-        let total = units * 100 + frac
-        return total > 0 ? total : nil
-    }
-
     private static func extractMoneyCandidates(
         from normalizedLines: [(text: String, confidence: Float)]
     ) -> [ReceiptMoneyCandidate] {
-        let currencyPattern = "(?:¥|￥|RMB|CNY|人民币|实付金额|实际支付|实付款|实付|支付金额|付款金额|消费金额|本次支付|合计|总计|应付金额)\\s*[:：]?\\s*[-−]?\\s*(?:¥|￥)?\\s*([0-9]+(?:,[0-9]{3})*)(?:[.]([0-9]{1,2}))?(?![0-9.,])"
-        let heroPattern = "^[-−]\\s*([0-9]{1,7}(?:,[0-9]{3})*)[.]([0-9]{2})$"
-        guard let currencyRegex = try? NSRegularExpression(pattern: currencyPattern, options: .caseInsensitive),
-              let heroRegex = try? NSRegularExpression(pattern: heroPattern, options: []) else {
-            return []
-        }
-
-        let hasPaymentContext = normalizedLines.contains { item in
-            item.text.range(
-                of: "支付成功|付款成功|交易成功|账单详情|支付方式|当前状态|微信支付|支付宝|商户全称|收款方",
-                options: .regularExpression
-            ) != nil
+        let paid = explicitPaidLabels.joined(separator: "|")
+        let pattern = #"(?:¥|￥|RMB|CNY|人民币|\#(paid)|合计|总计|应付金额|总价)\s*[:：]?\s*[-−]?\s*[¥￥]?\s*([0-9]+(?:,[0-9]{3})*(?:[.][0-9]{1,2})?)(?![0-9.,])"#
+        guard let money = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return [] }
+        let hasPaymentContext = normalizedLines.contains {
+            $0.text.range(of: "支付成功|付款成功|交易成功|账单详情|支付方式|当前状态|微信支付|支付宝|商户全称|收款方",
+                          options: .regularExpression) != nil
         }
 
         var results: [ReceiptMoneyCandidate] = []
         for (idx, item) in normalizedLines.enumerated() {
             let line = item.text
-            let nsRange = NSRange(line.startIndex..., in: line)
-            let lineHasExplicitPaid = containsAny(line, explicitPaidLabels)
-            let lineHasDiscount = containsAny(line, discountExclusions)
-            let prevLineText = idx > 0 ? normalizedLines[idx - 1].text : ""
-            let prevLineIsPaidLabel = containsAny(prevLineText, explicitPaidLabels)
-                && !containsAny(prevLineText, discountExclusions)
-            let prevLineIsDiscountLabel = containsAny(prevLineText, discountExclusions)
-                && !containsAny(prevLineText, explicitPaidLabels)
-
-            let matches = currencyRegex.matches(in: line, range: nsRange)
-            if !matches.isEmpty {
-                var prevMatchEnd = line.startIndex
-                for match in matches {
-                    guard let fullRange = Range(match.range(at: 0), in: line),
-                          let unitsRange = Range(match.range(at: 1), in: line) else { continue }
-                    let fracText: String
-                    if let fRange = Range(match.range(at: 2), in: line) {
-                        fracText = String(line[fRange])
-                    } else {
-                        fracText = ""
-                    }
-                    let sliceStart = prevMatchEnd <= fullRange.lowerBound ? prevMatchEnd : line.startIndex
-                    prevMatchEnd = fullRange.upperBound
-                    guard let cents = parseMatchedCents(unitsText: String(line[unitsRange]), fracText: fracText) else {
-                        continue
-                    }
-
-                    let matchedSnippet = String(line[fullRange])
-                    let maxLookback = line.index(
-                        fullRange.lowerBound,
-                        offsetBy: -min(12, line.distance(from: sliceStart, to: fullRange.lowerBound))
-                    )
-                    let prefixStart = max(sliceStart, maxLookback)
-                    let localContext = String(line[prefixStart..<fullRange.lowerBound]) + matchedSnippet
-                    let isExplicitHere = containsAny(localContext, explicitPaidLabels) || prevLineIsPaidLabel
-                    let isDiscountHere = containsAny(localContext, discountExclusions)
-                        || (lineHasDiscount && !lineHasExplicitPaid)
-                        || (prevLineIsDiscountLabel && !isExplicitHere)
-
-                    if isDiscountHere && !isExplicitHere {
-                        continue
-                    }
-                    let priority = isExplicitHere ? 3 : (lineHasExplicitPaid && !lineHasDiscount ? 3 : 1)
-                    results.append(ReceiptMoneyCandidate(
-                        cents: cents,
-                        confidence: item.confidence,
-                        priority: priority,
-                        lineIndex: idx
-                    ))
+            if line.contains("\u{0336}") || line.contains("\u{0335}") { continue }
+            let previous = idx == 0 ? "" : normalizedLines[idx - 1].text
+            let labelOnly = previous.range(of: "[0-9]", options: .regularExpression) == nil
+            let paidAbove = labelOnly && containsAny(previous, explicitPaidLabels)
+                && !containsAny(previous, discountExclusions)
+            let discountAbove = labelOnly && containsAny(previous, discountExclusions)
+            let matches = money.matches(in: line, range: NSRange(line.startIndex..., in: line))
+            if matches.isEmpty {
+                let signed = line.range(of: #"^[-−]\s*[0-9][0-9,]*[.][0-9]{2}\z"#, options: .regularExpression) != nil
+                guard paidAbove || (signed && hasPaymentContext && !discountAbove) else { continue }
+                let number = signed ? String(line.dropFirst()) : line
+                if let cents = LedgerText.parseCents(number), cents <= 9_999_999_999 {
+                    results.append(ReceiptMoneyCandidate(cents: cents, confidence: item.confidence,
+                                                         priority: paidAbove ? 3 : 2, lineIndex: idx))
                 }
                 continue
             }
-
-            if hasPaymentContext && !lineHasDiscount && !prevLineIsDiscountLabel {
-                if let heroMatch = heroRegex.firstMatch(in: line, range: nsRange),
-                   let unitsRange = Range(heroMatch.range(at: 1), in: line),
-                   let fracRange = Range(heroMatch.range(at: 2), in: line),
-                   let cents = parseMatchedCents(unitsText: String(line[unitsRange]), fracText: String(line[fracRange])) {
-                    results.append(ReceiptMoneyCandidate(
-                        cents: cents,
-                        confidence: item.confidence,
-                        priority: prevLineIsPaidLabel ? 3 : 2,
-                        lineIndex: idx
-                    ))
-                }
+            var cursor = line.startIndex
+            for match in matches {
+                guard let full = Range(match.range, in: line),
+                      let number = Range(match.range(at: 1), in: line) else { continue }
+                let first = cursor == line.startIndex
+                let context = String(line[cursor..<full.upperBound])
+                cursor = full.upperBound
+                let explicit = containsAny(context, explicitPaidLabels)
+                if containsAny(context, discountExclusions) || (first && discountAbove && !explicit) { continue }
+                guard let cents = LedgerText.parseCents(String(line[number])), cents <= 9_999_999_999 else { continue }
+                let contextual = hasPaymentContext && !containsAny(context, ["应付金额", "总价", "合计", "总计"])
+                let priority = explicit || (first && paidAbove) ? 3 : (contextual ? 2 : 1)
+                results.append(ReceiptMoneyCandidate(cents: cents, confidence: item.confidence,
+                                                     priority: priority, lineIndex: idx))
             }
         }
         return results
@@ -407,7 +359,7 @@ enum ReceiptParser {
         let normalized = lines.compactMap { item -> (text: String, confidence: Float)? in
             let text = normalizeText(item.text)
             guard !text.isEmpty else { return nil }
-            let clampedConf = min(1.0, max(0.0, item.confidence))
+            let clampedConf: Float = item.confidence.isFinite ? min(1, max(0, item.confidence)) : 0
             return (text, clampedConf)
         }
 
@@ -465,12 +417,14 @@ enum ReceiptParser {
             reviewReason = "检测到退款或收款字样，请人工核对"
         } else if ambiguous {
             reviewReason = "识别到多个不同金额，请人工核对"
+        } else if topPriority == 1 || Day.date(dateKey) == nil {
+            reviewReason = "支付信息或日期不明确，请人工核对"
         } else if calibrated < 0.72 {
             reviewReason = "识别置信度偏低，请人工核对"
         }
 
         return ReceiptV2Result(
-            amountCents: best.cents,
+            amountCents: refundOrIncome || ambiguous ? nil : best.cents,
             merchant: merchantInfo.merchant,
             brandKey: merchantInfo.brandKey,
             category: merchantInfo.category,
@@ -488,8 +442,11 @@ enum ReceiptParser {
         let pattern = "(?<![0-9])(?:([0-9]{1,2})\\s*(?:小时|小時|时|h)\\s*(?:([0-9]{1,2})\\s*(?:分钟|分鐘|分|min|m))?|([0-9]{1,4})\\s*(?:分钟|分鐘|分|min|m))"
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return nil }
         let nsRange = NSRange(line.startIndex..., in: line)
-        guard let match = regex.firstMatch(in: line, range: nsRange),
+        let matches = regex.matches(in: line, range: nsRange)
+        guard matches.count == 1, let match = matches.first,
               let fullRange = Range(match.range(at: 0), in: line) else { return nil }
+        let suffix = String(line[fullRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard suffix.first?.isNumber != true else { return nil }
         func part(_ index: Int) -> String {
             guard let range = Range(match.range(at: index), in: line) else { return "" }
             return String(line[range])
@@ -523,11 +480,11 @@ enum ReceiptParser {
         let normalized = lines.compactMap { item -> (text: String, confidence: Float)? in
             let text = normalizeText(item.text)
             guard !text.isEmpty else { return nil }
-            return (text, min(1.0, max(0.0, item.confidence)))
+            return (text, item.confidence.isFinite ? min(1, max(0, item.confidence)) : 0)
         }
 
         let uncertainSummary = normalized.contains { item in
-            item.text.range(of: "日均|周平均|上周|昨日|昨天|每日平均", options: .regularExpression) != nil
+            item.text.range(of: "日均|周平均|上周|昨日|昨天|每日平均|本周|每天平均", options: .regularExpression) != nil
         }
 
         let mostUsedIndex = normalized.firstIndex { item in
@@ -548,7 +505,7 @@ enum ReceiptParser {
                 if isPlausibleAppName(prefix) {
                     let appName = cleanMerchantName(prefix)
                     appMinutesMap[appName] = max(appMinutesMap[appName] ?? 0, parsed.minutes)
-                } else if idx > 0 {
+                } else if prefix.isEmpty && idx > 0 {
                     let prev = normalized[idx - 1].text
                     if extractDurationMinutes(from: prev) == nil && isPlausibleAppName(prev) {
                         let appName = cleanMerchantName(prev)
@@ -561,6 +518,8 @@ enum ReceiptParser {
             let explicitHeader = line.range(of: "屏幕使用时间|总计|合计|总时长", options: .regularExpression) != nil
                 || (idx > 0 && normalized[idx - 1].text.range(of: "屏幕使用时间|今天|总计|合计", options: .regularExpression) != nil)
             // Ignore chart y-axis gridline labels like standalone "60分钟" or "30分钟" when other total exists.
+            let leading = line[..<parsed.matchRange.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard leading.isEmpty || leading.range(of: "屏幕使用时间|今天|总计|合计|总时长", options: .regularExpression) != nil else { continue }
             let isLikelyAxisTick = !explicitHeader && (line == "60分钟" || line == "30分钟" || line == "60m" || line == "30m")
             if !isLikelyAxisTick {
                 totalCandidates.append(ReceiptScreenCandidate(
@@ -592,7 +551,9 @@ enum ReceiptParser {
 
         let totalMinutes = best?.minutes
         let conf = best?.confidence ?? 0
-        let needsReview = uncertainSummary || totalMinutes == nil || uniqueTotals.count > 1 || conf < 0.70
+        let inconsistent = topApps.reduce(0) { $0 + $1.minutes } > (totalMinutes ?? 0)
+        let needsReview = uncertainSummary || inconsistent || totalMinutes == nil || uniqueTotals.count > 1
+            || conf < 0.72 || Day.date(dateKey) == nil
 
         return ScreenTimeV2Result(
             totalMinutes: totalMinutes,

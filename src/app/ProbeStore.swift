@@ -243,87 +243,105 @@ public final class ProbeStore: @unchecked Sendable {
         capture: CaptureDraft? = nil,
         ledgerChange: LedgerChange? = nil
     ) throws -> SyncEvent {
+        try dbPool.write { db in
+            try insertLocalEvent(db, kind: kind, entityId: entityId, parents: parents, occurredAt: occurredAt,
+                                 timezone: timezone, payload: payload, explicitEventId: explicitEventId,
+                                 capture: capture, ledgerChange: ledgerChange)
+        }
+    }
+
+    private func insertLocalEvent(
+        _ db: Database,
+        restoringHistory: Bool = false,
+        kind: String,
+        entityId: String,
+        parents: [String] = [],
+        occurredAt: String = SyncDateCodec.nowUTCISO8601(),
+        timezone: String = TimeZone.current.identifier,
+        payload: [String: JSONValue],
+        explicitEventId: String? = nil,
+        capture: CaptureDraft? = nil,
+        ledgerChange: LedgerChange? = nil
+    ) throws -> SyncEvent {
         let parentsJSON = try Self.encodeJSON(parents)
         let payloadJSON = try Self.encodeJSON(payload)
         let eventId = explicitEventId ?? "evt-\(UUID().uuidString.lowercased())"
-
-        return try dbPool.write { db in
-            if let existing = try Self.fetchEvent(db, eventId: eventId) {
-                let matchesAll = existing.originId == originId
-                    && existing.entityId == entityId
-                    && existing.parents == parents
-                    && existing.kind == kind
-                    && existing.occurredAt == occurredAt
-                    && existing.timezone == timezone
-                    && existing.payload == payload
-                if matchesAll {
-                    return existing
-                }
-                throw ProbeStoreError.eventTampered(eventId)
+        if let existing = try Self.fetchEvent(db, eventId: eventId) {
+            let matchesAll = existing.originId == originId
+                && existing.entityId == entityId
+                && existing.parents == parents
+                && existing.kind == kind
+                && existing.occurredAt == occurredAt
+                && existing.timezone == timezone
+                && existing.payload == payload
+            if matchesAll {
+                return existing
             }
-
-            let heads = try Self.heads(db, entity: entityId)
-            guard heads.map(\.eventId).sorted() == parents.sorted() else { throw JournalError.stale }
-            if let ledgerChange {
-                try ledgerChange.validate(in: Self.snapshot(db))
-                if case .account(let a) = ledgerChange {
-                    let key = "photo:" + a.id
-                    try db.execute(sql: "DELETE FROM meta WHERE key=?", arguments: [key])
-                    if let path = a.customPhotoPath {
-                        try db.execute(sql: "INSERT INTO meta(key,value) VALUES (?,?)", arguments: [key, path])
-                    }
-                }
-            }
-            if let capture {
-                if capture.needsReview {
-                    try db.execute(sql: """
-                        UPDATE captures SET draft = NULL WHERE fingerprint = ?1 AND draft IS NOT NULL
-                        AND NOT EXISTS (SELECT 1 FROM events WHERE json_extract(payload, '$.fingerprint') = ?1)
-                        """, arguments: [capture.id])
-                    guard db.changesCount == 1 else { throw JournalError.duplicate }
-                } else {
-                    guard try !Self.containsCapture(db, capture.id) else { throw JournalError.duplicate }
-                    try db.execute(sql: "INSERT INTO captures(fingerprint) VALUES (?)", arguments: [capture.id])
-                }
-            }
-            let currentSeq = try Int64.fetchOne(
-                db,
-                sql: "SELECT received_seq FROM sync_cursors WHERE origin_id = ?",
-                arguments: [originId]
-            ) ?? 0
-            let nextSeq = currentSeq + 1
-
-            try db.execute(
-                sql: """
-                    INSERT INTO events(event_id, origin_id, origin_seq, entity_id, parents, kind, occurred_at, timezone, payload)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                arguments: [eventId, originId, nextSeq, entityId, parentsJSON, kind, occurredAt, timezone, payloadJSON]
-            )
-            try Self.validateGraphIntegrity(db, addedIds: [eventId])
-            try db.execute(
-                sql: """
-                    INSERT INTO sync_cursors(origin_id, received_seq) VALUES (?, ?)
-                    ON CONFLICT(origin_id) DO UPDATE SET received_seq = excluded.received_seq
-                """,
-                arguments: [originId, nextSeq]
-            )
-
-            let inserted = SyncEvent(
-                eventId: eventId,
-                originId: originId,
-                originSeq: nextSeq,
-                entityId: entityId,
-                parents: parents,
-                kind: kind,
-                occurredAt: occurredAt,
-                timezone: timezone,
-                payload: payload
-            )
-            try inserted.validateWire()
-            try Self.refreshLedger(db, entity: entityId)
-            return inserted
+            throw ProbeStoreError.eventTampered(eventId)
         }
+
+        let heads = try Self.heads(db, entity: entityId)
+        guard heads.map(\.eventId).sorted() == parents.sorted() else { throw JournalError.stale }
+        if let ledgerChange {
+            try ledgerChange.validate(in: Self.snapshot(db), restoringHistory: restoringHistory)
+            if case .account(let a) = ledgerChange {
+                let key = "photo:" + a.id
+                try db.execute(sql: "DELETE FROM meta WHERE key=?", arguments: [key])
+                if let path = a.customPhotoPath {
+                    try db.execute(sql: "INSERT INTO meta(key,value) VALUES (?,?)", arguments: [key, path])
+                }
+            }
+        }
+        if let capture {
+            if capture.needsReview {
+                try db.execute(sql: """
+                    UPDATE captures SET draft = NULL WHERE fingerprint = ?1 AND draft IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM events WHERE json_extract(payload, '$.fingerprint') = ?1)
+                    """, arguments: [capture.id])
+                guard db.changesCount == 1 else { throw JournalError.duplicate }
+            } else {
+                guard try !Self.containsCapture(db, capture.id) else { throw JournalError.duplicate }
+                try db.execute(sql: "INSERT INTO captures(fingerprint) VALUES (?)", arguments: [capture.id])
+            }
+        }
+        let currentSeq = try Int64.fetchOne(
+            db,
+            sql: "SELECT received_seq FROM sync_cursors WHERE origin_id = ?",
+            arguments: [originId]
+        ) ?? 0
+        guard (0..<9_007_199_254_740_991).contains(currentSeq) else { throw LedgerError.overflow }
+        let nextSeq = currentSeq + 1
+
+        try db.execute(
+            sql: """
+                INSERT INTO events(event_id, origin_id, origin_seq, entity_id, parents, kind, occurred_at, timezone, payload)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            arguments: [eventId, originId, nextSeq, entityId, parentsJSON, kind, occurredAt, timezone, payloadJSON]
+        )
+        try Self.validateGraphIntegrity(db, addedIds: [eventId])
+        try db.execute(
+            sql: """
+                INSERT INTO sync_cursors(origin_id, received_seq) VALUES (?, ?)
+                ON CONFLICT(origin_id) DO UPDATE SET received_seq = excluded.received_seq
+            """,
+            arguments: [originId, nextSeq]
+        )
+
+        let inserted = SyncEvent(
+            eventId: eventId,
+            originId: originId,
+            originSeq: nextSeq,
+            entityId: entityId,
+            parents: parents,
+            kind: kind,
+            occurredAt: occurredAt,
+            timezone: timezone,
+            payload: payload
+        )
+        try inserted.validateWire()
+        try Self.refreshLedger(db, entity: entityId)
+        return inserted
     }
 
     /// Ingests remote events in a single transaction, enforcing idempotency, conflict/DAG checks,
@@ -402,6 +420,7 @@ public final class ProbeStore: @unchecked Sendable {
                     arguments: [origin, cursor]
                 )
                 for seq in seqs {
+                    guard cursor < 9_007_199_254_740_991 else { throw LedgerError.overflow }
                     if seq == cursor + 1 {
                         cursor = seq
                     } else if seq > cursor + 1 {
@@ -603,8 +622,21 @@ public final class ProbeStore: @unchecked Sendable {
             parent = try latestHeadEventId(forEntity: entity)
             if let parent, let previous = try dbPool.read({ db in try Self.fetchEvent(db, eventId: parent) }) {
                 if previous.payload == payload && previous.fact == fact { return }
-                if fields["source"]?.stringValue == "healthkit",
-                   (previous.fact == .void || previous.payload["source"]?.stringValue == "manual") {
+                let incoming = fields["source"]?.stringValue
+                if incoming == "healthkit", previous.payload["source"]?.stringValue == "healthkit",
+                   let last = SyncDateCodec.parseUTCISO8601(previous.occurredAt) {
+                    guard time >= last else { throw JournalError.stale }
+                    // A temporarily unavailable metric must not erase an earlier reading today.
+                    if fact == .activity {
+                        for (key, value) in fields where value == .null {
+                            payload[key] = previous.payload[key] ?? .null
+                        }
+                        if previous.payload == payload { return }
+                    }
+                }
+                if incoming == "healthkit" || incoming == "shortcut_fallback",
+                   (previous.fact == .void || previous.payload["source"]?.stringValue == "manual"
+                    || (incoming == "healthkit" && previous.payload["source"]?.stringValue != "healthkit")) {
                     throw JournalError.protectedEntry
                 }
             }
@@ -702,7 +734,29 @@ public final class ProbeStore: @unchecked Sendable {
     }
 }
 
-extension ProbeStore: LedgerRepository {
+extension ProbeStore: LedgerRestoreRepository {
+    // The read/plan happened outside GRDB. A changed book invalidates the entire plan.
+    func applyRestore(_ changes: [LedgerChange], expected: LedgerSnapshot) throws {
+        try dbPool.write { db in
+            guard try Self.snapshot(db) == expected else { throw JournalError.stale }
+            var versions = expected.versions
+            for change in changes {
+                let event = try insertLocalEvent(db, restoringHistory: true, kind: change.kind, entityId: change.entityId,
+                    parents: versions[change.entityId].map { [$0] } ?? [], timezone: "UTC",
+                    payload: change.payload(), ledgerChange: change)
+                versions[change.entityId] = event.eventId
+            }
+        }
+    }
+
+    func saveCapture(_ entry: LedgerEntry, draft: CaptureDraft) throws {
+        let change = LedgerChange.entry(entry)
+        var fields = try change.payload()
+        fields["fingerprint"] = .string(draft.id)
+        try appendLocalEvent(kind: change.kind, entityId: change.entityId, timezone: "UTC",
+                             payload: fields, capture: draft, ledgerChange: change)
+    }
+
     @discardableResult
     func save(_ change: LedgerChange, replacing version: String? = nil) throws -> String {
         let event = try appendLocalEvent(kind: change.kind, entityId: change.entityId,

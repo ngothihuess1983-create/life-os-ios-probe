@@ -70,6 +70,11 @@ struct BackupRestoreResult: Equatable, Sendable {
     let skippedUnchanged: Int
 }
 
+// A multi-event restore may never fall back to independent save calls.
+protocol LedgerRestoreRepository: LedgerRepository {
+    func applyRestore(_ changes: [LedgerChange], expected: LedgerSnapshot) throws
+}
+
 enum LedgerBackupService {
     static let formatIdentifier = "lifeos.ledger.backup"
     static let currentSchemaVersion = 3
@@ -127,8 +132,8 @@ enum LedgerBackupService {
     }
 
     static func exportJSONData(
-        from repository: LedgerRepository = ProbeStore.shared,
-        originId: String? = ProbeStore.shared.originId
+        from repository: LedgerRepository,
+        originId: String? = nil
     ) throws -> Data {
         let snapshot = try repository.ledgerSnapshot()
         return try exportJSONData(from: snapshot, originId: originId)
@@ -147,14 +152,14 @@ enum LedgerBackupService {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
-        try? dir.setResourceValues(values)
+        try dir.setResourceValues(values)
         return dir
     }
 
     // Exports a local-only JSON backup file excluded from iCloud Backup.
     static func writeLocalBackupFile(
-        from repository: LedgerRepository = ProbeStore.shared,
-        originId: String? = ProbeStore.shared.originId
+        from repository: LedgerRepository,
+        originId: String? = nil
     ) throws -> URL {
         let data = try exportJSONData(from: repository, originId: originId)
         let dir = try localBackupsDirectory()
@@ -166,11 +171,11 @@ enum LedgerBackupService {
             comps.year ?? 0, comps.month ?? 0, comps.day ?? 0,
             comps.hour ?? 0, comps.minute ?? 0, comps.second ?? 0
         )
-        var fileURL = dir.appendingPathComponent("lifeos-ledger-\(stamp).json", isDirectory: false)
+        var fileURL = dir.appendingPathComponent("lifeos-ledger-\(stamp)-\(UUID().uuidString).json", isDirectory: false)
         try data.write(to: fileURL, options: [.atomic])
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
-        try? fileURL.setResourceValues(values)
+        try fileURL.setResourceValues(values)
         return fileURL
     }
 
@@ -240,12 +245,15 @@ enum LedgerBackupService {
             errors.append("无法重算校验和：\(error.localizedDescription)")
         }
 
+        if !envelope.customPhotosExcluded || SyncDateCodec.parseUTCISO8601(envelope.exportedAt) == nil {
+            errors.append("备份元数据无效")
+        }
         let payload = envelope.payload
         let activeEntries = payload.entries.filter { !$0.voided }
         let voidedEntries = payload.entries.filter(\.voided)
 
         if payload.accounts.contains(where: { $0.customPhotoPath != nil }) {
-            warnings.append("备份中包含本地照片路径字段，恢复时将自动忽略以保护隐私。")
+            errors.append("备份包含本地照片路径，已拒绝恢复。")
         }
 
         // Verify uniqueness and Wire/Engine invariants on the standalone backup payload.
@@ -253,8 +261,15 @@ enum LedgerBackupService {
         if Set(accountIds).count != accountIds.count {
             errors.append("备份中存在重复的账户 ID")
         }
+        let changes = payload.accounts.map(LedgerChange.account) + payload.entries.map(LedgerChange.entry)
+            + payload.rules.map(LedgerChange.recurring) + payload.rates.map(LedgerChange.rate)
+        do {
+            for change in changes { try change.validateEnvelope() }
+        } catch {
+            errors.append("备份含无效标识符或超出同步范围的整数")
+        }
         for acc in payload.accounts {
-            if !SyncEvent.validID(acc.id) || acc.name.isEmpty {
+            if !SyncEvent.validID(acc.id) || acc.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 errors.append("账户数据无效（ID: \(acc.id)）")
             }
         }
@@ -287,7 +302,15 @@ enum LedgerBackupService {
             rules: payload.rules,
             rates: payload.rates
         )
+        var occurrences = Set<String>()
+        let ruleSet = Set(ruleIds)
         for entry in payload.entries {
+            if let id = entry.recurringRuleId {
+                if !ruleSet.contains(id) || (entry.type != .expense && entry.type != .income)
+                    || (!entry.voided && !occurrences.insert(id + ":" + entry.businessDate).inserted) {
+                    errors.append("周期账单引用或日期重复（\(entry.id)）")
+                }
+            }
             if !SyncEvent.validID(entry.id) {
                 errors.append("账单 ID 不合法（\(entry.id)）")
                 continue
@@ -407,10 +430,11 @@ enum LedgerBackupService {
     // any corruption or invariant violation leaves the original database 100% untouched.
     static func restore(
         data: Data,
-        into repository: LedgerRepository = ProbeStore.shared
+        into repository: LedgerRepository
     ) throws -> BackupRestoreResult {
         let liveSnapshot = try repository.ledgerSnapshot()
         let report = inspect(data: data, against: liveSnapshot)
+        guard report.schemaVersion != nil else { throw LedgerBackupError.corruptedJSON("JSON") }
         guard report.checksumVerified else {
             throw LedgerBackupError.checksumMismatch
         }
@@ -429,135 +453,73 @@ enum LedgerBackupService {
 
         // Phase 1: Build and validate the entire mutation plan on an in-memory simulation first.
         var simBook = liveSnapshot
-        var plannedSteps: [(change: LedgerChange, replacing: String?, bucket: Int)] = []
+        var plannedSteps: [LedgerChange] = []
         var skippedUnchanged = 0
+        var appliedAccounts = 0
+        var appliedRates = 0
+        var appliedRules = 0
+        var appliedEntries = Set<String>()
 
-        // Helper to apply a step to the simulated snapshot and validate strictly.
-        func plan(_ change: LedgerChange, replacing version: String?, bucket: Int) throws {
-            try change.validate(in: simBook)
-            plannedSteps.append((change, replacing: version, bucket: bucket))
-            let fakeVersion = "sim-\(plannedSteps.count)"
-            simBook.versions[change.entityId] = fakeVersion
+        func plan(_ change: LedgerChange) throws {
+            try change.validate(in: simBook, restoringHistory: true)
+            plannedSteps.append(change)
             switch change {
             case .rate(let fx):
+                appliedRates += 1
                 simBook.rates.removeAll { $0.id == fx.id }
                 simBook.rates.append(fx)
             case .account(let acc):
+                appliedAccounts += 1
                 simBook.accounts.removeAll { $0.id == acc.id }
                 simBook.accounts.append(acc)
             case .recurring(let rule):
+                appliedRules += 1
                 simBook.rules.removeAll { $0.id == rule.id }
                 simBook.rules.append(rule)
             case .entry(let entry):
+                appliedEntries.insert(entry.id)
                 simBook.entries.removeAll { $0.id == entry.id }
                 simBook.entries.append(entry)
             }
         }
 
-        // 1. FX rates first.
         for fx in payload.rates {
-            if let existing = simBook.rates.first(where: { $0.id == fx.id }) {
-                if existing == fx {
-                    skippedUnchanged += 1
-                    continue
-                }
-                let ver = simBook.versions[LedgerChange.rate(existing).entityId]
-                try plan(.rate(fx), replacing: ver, bucket: 0)
-            } else {
-                try plan(.rate(fx), replacing: nil, bucket: 0)
-            }
+            if simBook.rates.contains(fx) { skippedUnchanged += 1; continue }
+            try plan(.rate(fx))
         }
-
-        // 2. Accounts next (preserve local customPhotoPath if account already exists locally).
-        for rawAccount in payload.accounts {
-            var incoming = rawAccount
-            incoming.customPhotoPath = nil
-            if let existing = simBook.accounts.first(where: { $0.id == incoming.id }) {
-                incoming.customPhotoPath = existing.customPhotoPath
-                if existing == incoming {
-                    skippedUnchanged += 1
-                    continue
-                }
-                let ver = simBook.versions[LedgerChange.account(existing).entityId]
-                try plan(.account(incoming), replacing: ver, bucket: 1)
-            } else {
-                try plan(.account(incoming), replacing: nil, bucket: 1)
-            }
+        for var account in payload.accounts {
+            let existing = simBook.accounts.first { $0.id == account.id }
+            account.customPhotoPath = existing?.customPhotoPath
+            if existing == account { skippedUnchanged += 1; continue }
+            try plan(.account(account))
         }
-
-        // 3. Recurring rules before entries (so recurringRuleId references validate cleanly).
         for rule in payload.rules {
-            if let existing = simBook.rules.first(where: { $0.id == rule.id }) {
-                if existing == rule {
-                    skippedUnchanged += 1
-                    continue
-                }
-                let ver = simBook.versions[LedgerChange.recurring(existing).entityId]
-                try plan(.recurring(rule), replacing: ver, bucket: 2)
-            } else {
-                try plan(.recurring(rule), replacing: nil, bucket: 2)
-            }
+            if simBook.rules.contains(rule) { skippedUnchanged += 1; continue }
+            try plan(.recurring(rule))
         }
 
-        // 4. Entries last (respect LedgerWire's rule that a new entry cannot be created directly as voided,
-        // and voiding an existing entry must only flip voided=true on matching fields).
-        for entry in payload.entries {
-            if let existing = simBook.entries.first(where: { $0.id == entry.id }) {
-                if existing == entry || existing.voided {
-                    skippedUnchanged += 1
-                    continue
-                }
-                let ver = simBook.versions[LedgerChange.entry(existing).entityId]
-                if entry.voided {
-                    var activeTarget = entry
-                    activeTarget.voided = false
-                    if existing != activeTarget {
-                        try plan(.entry(activeTarget), replacing: ver, bucket: 3)
-                        let updatedVer = simBook.versions[LedgerChange.entry(activeTarget).entityId]
-                        try plan(.entry(entry), replacing: updatedVer, bucket: 3)
-                    } else {
-                        try plan(.entry(entry), replacing: ver, bucket: 3)
-                    }
-                } else {
-                    try plan(.entry(entry), replacing: ver, bucket: 3)
-                }
-            } else {
-                if entry.voided {
-                    var activeFirst = entry
-                    activeFirst.voided = false
-                    try plan(.entry(activeFirst), replacing: nil, bucket: 3)
-                    let createdVer = simBook.versions[LedgerChange.entry(activeFirst).entityId]
-                    try plan(.entry(entry), replacing: createdVer, bucket: 3)
-                } else {
-                    try plan(.entry(entry), replacing: nil, bucket: 3)
-                }
+        // Replay tombstones first so a replacement may reuse a voided occurrence.
+        for entry in payload.entries.filter({ $0.voided }) + payload.entries.filter({ !$0.voided }) {
+            let existing = simBook.entries.first { $0.id == entry.id }
+            if existing == entry || existing?.voided == true {
+                skippedUnchanged += 1
+                continue
             }
+            var active = entry
+            active.voided = false
+            if existing != active { try plan(.entry(active)) }
+            if entry.voided { try plan(.entry(entry)) }
         }
 
-        // Phase 2: Commit the validated plan against the real repository, tracking live event versions.
-        var liveVersions = liveSnapshot.versions
-        var appliedRates = 0
-        var appliedAccounts = 0
-        var appliedRules = 0
-        var appliedEntries = 0
-
-        for step in plannedSteps {
-            let entityId = step.change.entityId
-            let currentVer = step.replacing != nil ? liveVersions[entityId] : nil
-            let newVer = try repository.save(step.change, replacing: currentVer)
-            liveVersions[entityId] = newVer
-            switch step.bucket {
-            case 0: appliedRates += 1
-            case 1: appliedAccounts += 1
-            case 2: appliedRules += 1
-            default: appliedEntries += 1
-            }
+        guard let atomic = repository as? any LedgerRestoreRepository else {
+            throw LedgerBackupError.validationFailed(["当前存储不支持事务恢复"])
         }
+        try atomic.applyRestore(plannedSteps, expected: liveSnapshot)
 
         return BackupRestoreResult(
             report: report,
             appliedAccounts: appliedAccounts,
-            appliedEntries: appliedEntries,
+            appliedEntries: appliedEntries.count,
             appliedRules: appliedRules,
             appliedRates: appliedRates,
             skippedUnchanged: skippedUnchanged

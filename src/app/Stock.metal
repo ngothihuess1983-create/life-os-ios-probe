@@ -145,7 +145,7 @@ static inline SkyRippleSample skySurfaceRipples(
 ) {
     float2 scaled = aspectUV * gridScale;
     float2 baseId = floor(scaled);
-    float2 local = fract(scaled);
+    float2 cellUV = fract(scaled);
 
     float glintSum = 0.0;
     float2 dispSum = float2(0.0);
@@ -158,7 +158,7 @@ static inline SkyRippleSample skySurfaceRipples(
             float phase = fract(cycle);
             float epoch = floor(cycle);
             float2 pos = skyHash22(cell + float2(epoch * 19.37 + seed)) * 0.64 + 0.18;
-            float2 delta = (local - (float2(float(ox), float(oy)) + pos));
+            float2 delta = (cellUV - (float2(float(ox), float(oy)) + pos));
             float dist = length(delta);
 
             float radius = phase * maxRadius;
@@ -229,7 +229,7 @@ static inline float skySnowLayer(
 //              4=fog, 5=lightRain, 6=heavyRain, 7=thunderstorm, 8=snow
 [[ stitchable ]] half4 skyPool(float2 p, SwiftUI::Layer layer, float2 size, float2 touch, float rippleT, float time, float weatherCode, float darkMode) {
     const bool rippleActive = (rippleT > 0.0001 && rippleT < 1.12);
-    const bool weatherActive = (weatherCode >= -0.5 && weatherCode <= 8.5);
+    const bool weatherActive = (weatherCode >= 0.0 && weatherCode <= 8.0 && weatherCode == floor(weatherCode));
     if (!rippleActive && !weatherActive) {
         return layer.sample(p);
     }
@@ -275,7 +275,7 @@ static inline float skySnowLayer(
         float rayA = 0.5 + 0.5 * sin(shaftCoord * 1.45 - t * 0.22);
         float rayB = 0.5 + 0.5 * sin(shaftCoord * 2.70 + t * 0.16 + 1.3);
         float rayMod = skyFbm(float2(shaftCoord * 0.55, uv.y * 1.4 - t * 0.06));
-        float falloff = smoothstep(1.15, -0.05, uv.y) * smoothstep(-0.15, 0.95, uv.x);
+        float falloff = (1.0 - smoothstep(-0.05, 1.15, uv.y)) * smoothstep(-0.15, 0.95, uv.x);
         float beams = (rayA * 0.6 + rayB * 0.4) * smoothstep(0.28, 0.85, rayMod) * falloff;
 
         float caustic = sin(uv.x * 16.0 + t * 0.75 + sin(uv.y * 11.0 - t * 0.5)) *
@@ -316,8 +316,8 @@ static inline float skySnowLayer(
             float crossH = (1.0 - smoothstep(0.0, 0.022, abs(sq.y))) * (1.0 - smoothstep(0.0, 0.16, abs(sq.x)));
             float crossV = (1.0 - smoothstep(0.0, 0.022, abs(sq.x))) * (1.0 - smoothstep(0.0, 0.16, abs(sq.y)));
             float sparkle = (layerIdx == 0) ? (crossH + crossV) * 0.45 : 0.0;
-            float twinkle = 0.45 + 0.55 * sin(t * (1.6 + sh.y * 2.8) + sh.x * 19.0);
-            stars += hasStar * (core + sparkle) * twinkle * smoothstep(0.95, 0.05, uv.y);
+            float twinkle = 0.5 + 0.5 * sin(t * (1.6 + sh.y * 2.8) + sh.x * 19.0);
+            stars += hasStar * (core + sparkle) * twinkle * (1.0 - smoothstep(0.05, 0.95, uv.y));
         }
 
         float3 moonCol = float3(0.94, 0.95, 0.86);
@@ -406,7 +406,7 @@ static inline float skySnowLayer(
         float strikeIdx = floor(t / 6.4);
         float strikeOrigin = 0.5 + (skyHash12(float2(strikeIdx, 3.7)) - 0.5) * 0.65 * aspect;
         float boltX = aspectUV.x - strikeOrigin + sin(uv.y * 12.0 + strikeIdx * 5.0) * 0.08;
-        float boltCorridor = exp(-boltX * boltX * 36.0) * smoothstep(0.95, 0.0, uv.y);
+        float boltCorridor = exp(-boltX * boltX * 36.0) * (1.0 - smoothstep(0.0, 0.95, uv.y));
         float lightning = flashPulse * (0.38 * cloudBreak + 0.62 * boltCorridor + glints * 0.45);
 
         float3 stormCol = float3(0.76, 0.84, 0.98);
@@ -415,7 +415,7 @@ static inline float skySnowLayer(
         addGlow += flashCol * (lightning * 0.36);
         atmTint = float3(0.22, 0.24, 0.40);
         atmMix = 0.08 * (1.0 - flashPulse * 0.5);
-    } else {
+    } else if (mode == 8) {
         // 8: snow — 3-layer rotating hexagonal / dendritic snow crystals with soft parallax depth.
         float farFlakes  = skySnowLayer(aspectUV, t, 14.0, 0.34, 0.16, 0.15, 2.1);
         float midFlakes  = skySnowLayer(aspectUV, t,  9.5, 0.48, 0.22, 0.72, 13.7);

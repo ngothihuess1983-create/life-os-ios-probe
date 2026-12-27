@@ -53,8 +53,14 @@ enum LedgerEngine {
     // Balance legs of one entry that land on projected accounts. Account-independent invariants
     // always hold and a present account is checked in full, so a corrupt leg on an existing account
     // still fails. An absent account (later sync page, unresolved conflict) only drops its own leg.
+    static func validateUnlinked(_ entry: LedgerEntry) throws {
+        _ = try legs(entry, accounts: [:])
+    }
+
     private static func legs(_ e: LedgerEntry, accounts: [String: LedgerAccount]) throws -> [(id: String, cents: Int64)] {
-        guard e.amountCents > 0, !e.source.isEmpty,
+        guard SyncEvent.validID(e.accountId), e.targetAccountId.map(SyncEvent.validID) ?? true,
+              e.recurringRuleId.map(SyncEvent.validID) ?? true,
+              e.amountCents > 0, !e.source.isEmpty,
               e.currency != .CNY || e.fxRateMicros == scale,
               try convert(e.amountCents, from: e.fxRateMicros) == e.baseCents
         else { throw LedgerError.invalid }
@@ -87,7 +93,7 @@ enum LedgerEngine {
         return result
     }
 
-    private static func add(_ a: Int64, _ b: Int64) throws -> Int64 {
+    static func add(_ a: Int64, _ b: Int64) throws -> Int64 {
         let (sum, overflow) = a.addingReportingOverflow(b)
         if overflow { throw LedgerError.overflow }
         return sum
@@ -158,7 +164,8 @@ enum LedgerEngine {
 
     static func validate(_ rule: RecurringRule) throws {
         let start = try date(rule.nextDueDate)
-        guard rule.amountCents > 0, !rule.title.isEmpty, rule.remindDaysBefore >= 0,
+        guard rule.amountCents > 0, !rule.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              SyncEvent.validID(rule.accountId), (0...3_652_059).contains(rule.remindDaysBefore),
               rule.paused == (rule.pausedSince != nil) else { throw LedgerError.invalid }
         if let since = rule.pausedSince { _ = try date(since) }
         if case .everyNDays(let n) = rule.cadence, !(1...3652059).contains(n) { throw LedgerError.invalid }
@@ -185,8 +192,12 @@ enum LedgerEngine {
                 rule.anchorDay = anchor
                 var parts = c.dateComponents([.year, .month], from: current)
                 parts.day = 1
+                // Jump directly to the target month (or anniversary year), then clamp once.
+                let stride = rule.cadence == .monthly ? 1 : 12
+                let gap = c.dateComponents([.month], from: current, to: lower).month ?? 0
+                let jump = max(1, gap / stride) * stride
                 guard let first = c.date(from: parts),
-                      let month = c.date(byAdding: .month, value: rule.cadence == .monthly ? 1 : 12, to: first),
+                      let month = c.date(byAdding: .month, value: jump, to: first),
                       let days = c.range(of: .day, in: .month, for: month) else { throw LedgerError.invalid }
                 next = c.date(byAdding: .day, value: min(anchor, days.count) - 1, to: month)
             }
@@ -253,10 +264,21 @@ enum LedgerEngine {
         else { throw LedgerError.invalid }
         let items = try due(book, from: today, through: Day.key(last, zone: .gmt))
         let grouped = Dictionary(grouping: items, by: \.date)
-        var values = try balances(book)
+        // Future-dated entries replace their own recurring occurrence only on the posting day.
+        let accounts = firstById(book.accounts)
+        var opening = book
+        opening.entries = book.entries.filter { $0.businessDate <= today }
+        let future = Dictionary(grouping: book.entries.filter { !$0.voided && $0.businessDate > today },
+                                by: \.businessDate)
+        var values = try balances(opening)
         return try (0..<days).map { offset in
             guard let d = calendar.date(byAdding: .day, value: offset, to: start) else { throw LedgerError.invalid }
             let key = Day.key(d, zone: .gmt)
+            for entry in future[key] ?? [] {
+                for leg in try legs(entry, accounts: accounts) {
+                    values[leg.id] = try add(values[leg.id, default: 0], leg.cents)
+                }
+            }
             for item in grouped[key] ?? [] {
                 let r = item.rule
                 guard let current = values[r.accountId] else { continue }

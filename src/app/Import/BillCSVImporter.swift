@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 import CryptoKit
 
 enum BillCSVSource: String, Codable, CaseIterable, Sendable {
@@ -21,6 +22,7 @@ enum BillCSVSource: String, Codable, CaseIterable, Sendable {
 }
 
 enum BillCSVImportError: LocalizedError, Sendable {
+    case malformedCSV
     case unreadableEncoding
     case unrecognizedFormat
     case missingRequiredColumns([String])
@@ -28,6 +30,7 @@ enum BillCSVImportError: LocalizedError, Sendable {
 
     var errorDescription: String? {
         switch self {
+        case .malformedCSV: return "CSV 文件过大、列数异常或引号未闭合。"
         case .unreadableEncoding:
             return "无法解码 CSV 文件，请确认导出自微信支付或支付宝官方账单（UTF-8 / GB18030）。"
         case .unrecognizedFormat:
@@ -107,8 +110,9 @@ private struct BillCSVColumnMap: Sendable {
 enum BillCSVImporter {
     // Decodes UTF-8 (with or without BOM), GB18030, GBK, or UTF-16 exported from WeChat Pay / Alipay.
     static func decodeCSVData(_ data: Data) throws -> String {
+        guard data.count <= 32 * 1024 * 1024 else { throw BillCSVImportError.malformedCSV }
         var bytes = data
-        if bytes.count >= 3, bytes[0] == 0xEF, bytes[1] == 0xBB, bytes[2] == 0xBF {
+        if bytes.starts(with: [0xEF, 0xBB, 0xBF]) {
             bytes = Data(bytes.dropFirst(3))
         }
 
@@ -124,21 +128,14 @@ enum BillCSVImporter {
             return normalizeLineEndings(gb18030)
         }
 
-        let gbkRaw = CFStringConvertEncodingToNSStringEncoding(
-            CFStringEncoding(CFStringEncodings.DOSChineseSimplif.rawValue)
-        )
-        let gbkEnc = String.Encoding(rawValue: gbkRaw)
-        if let gbk = String(data: bytes, encoding: gbkEnc), looksLikeBillText(gbk) {
-            return normalizeLineEndings(gbk)
-        }
-
         if let utf8Fallback = String(data: bytes, encoding: .utf8), !utf8Fallback.isEmpty {
             return normalizeLineEndings(utf8Fallback)
         }
         if let gbFallback = String(data: bytes, encoding: gb18030Enc), !gbFallback.isEmpty {
             return normalizeLineEndings(gbFallback)
         }
-        if let utf16 = String(data: bytes, encoding: .utf16), !utf16.isEmpty {
+        if (bytes.starts(with: [0xff, 0xfe]) || bytes.starts(with: [0xfe, 0xff])),
+           let utf16 = String(data: bytes, encoding: .utf16), !utf16.isEmpty {
             return normalizeLineEndings(utf16)
         }
         throw BillCSVImportError.unreadableEncoding
@@ -159,56 +156,48 @@ enum BillCSVImporter {
 
     // RFC-4180 CSV row parser handling quoted commas, escaped quotes (""), and Alipay trailing tabs.
     static func parseCSVRecords(_ text: String) -> [[String]] {
+        (try? checkedRecords(text)) ?? []
+    }
+
+    private static func checkedRecords(_ text: String) throws -> [[String]] {
+        guard text.utf8.count <= 64 * 1024 * 1024 else { throw BillCSVImportError.malformedCSV }
         var rows: [[String]] = []
         var currentRow: [String] = []
         var currentField = ""
         var inQuotes = false
-        let chars = Array(text)
-        var idx = 0
-
-        while idx < chars.count {
-            let ch = chars[idx]
+        var closedQuote = false
+        var iterator = normalizeLineEndings(text).makeIterator()
+        while let ch = iterator.next() {
+            guard currentRow.count < 256, rows.count < 250_000 else { throw BillCSVImportError.malformedCSV }
             if inQuotes {
                 if ch == "\"" {
-                    if idx + 1 < chars.count && chars[idx + 1] == "\"" {
-                        currentField.append("\"")
-                        idx += 2
-                        continue
-                    } else {
-                        inQuotes = false
-                        idx += 1
-                        continue
-                    }
+                    inQuotes = false
+                    closedQuote = true
                 } else {
                     currentField.append(ch)
-                    idx += 1
-                    continue
                 }
-            } else {
-                if ch == "\"" && currentField.trimmingCharacters(in: .whitespaces).isEmpty {
-                    currentField = ""
-                    inQuotes = true
-                    idx += 1
-                    continue
-                } else if ch == "," {
-                    currentRow.append(cleanCell(currentField))
-                    currentField = ""
-                    idx += 1
-                    continue
-                } else if ch == "\n" {
-                    currentRow.append(cleanCell(currentField))
+            } else if ch == "," || ch == "\n" {
+                currentRow.append(cleanCell(currentField))
+                currentField = ""
+                closedQuote = false
+                if ch == "\n" {
                     rows.append(currentRow)
                     currentRow = []
-                    currentField = ""
-                    idx += 1
-                    continue
-                } else {
-                    currentField.append(ch)
-                    idx += 1
-                    continue
                 }
+            } else if ch == "\"" && closedQuote {
+                currentField.append(ch)
+                inQuotes = true
+                closedQuote = false
+            } else if closedQuote {
+                guard ch.isWhitespace else { throw BillCSVImportError.malformedCSV }
+            } else if ch == "\"" && currentField.trimmingCharacters(in: .whitespaces).isEmpty {
+                currentField = ""
+                inQuotes = true
+            } else {
+                currentField.append(ch)
             }
         }
+        guard !inQuotes else { throw BillCSVImportError.malformedCSV }
         if !currentField.isEmpty || !currentRow.isEmpty {
             currentRow.append(cleanCell(currentField))
             rows.append(currentRow)
@@ -312,6 +301,8 @@ enum BillCSVImporter {
         guard !trimmed.isEmpty else { return nil }
         let dateToken = trimmed.split(whereSeparator: { $0 == " " || $0 == "T" }).first.map(String.init) ?? trimmed
         let normalized = dateToken.replacingOccurrences(of: "/", with: "-")
+        guard normalized.range(of: #"^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}\z"#,
+                               options: .regularExpression) != nil else { return nil }
         let parts = normalized.split(separator: "-").compactMap { Int($0) }
         guard parts.count == 3 else { return nil }
         let formatted = String(format: "%04ld-%02ld-%02ld", parts[0], parts[1], parts[2])
@@ -321,26 +312,20 @@ enum BillCSVImporter {
 
     private static func parseAmountCents(_ raw: String) -> Int64? {
         let half = raw.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? raw
-        let stripped = half
-            .replacingOccurrences(of: "¥", with: "")
-            .replacingOccurrences(of: "￥", with: "")
-            .replacingOccurrences(of: "CNY", with: "")
-            .replacingOccurrences(of: "RMB", with: "")
-            .replacingOccurrences(of: "元", with: "")
-            .replacingOccurrences(of: " ", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !stripped.isEmpty else { return nil }
-        let unsigned = stripped.hasPrefix("-") || stripped.hasPrefix("+")
-            ? String(stripped.dropFirst())
-            : stripped
-        guard let cents = LedgerFormat.parseCents(unsigned), cents > 0 else { return nil }
-        return cents
+        var value = half.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.first == "-" || value.first == "+" { value.removeFirst() }
+        for prefix in ["¥", "￥", "CNY", "RMB"] where value.hasPrefix(prefix) {
+            value.removeFirst(prefix.count)
+            break
+        }
+        if value.last == "元" { value.removeLast() }
+        return LedgerText.parseCents(value)
     }
 
     private static func isExcludedStatus(_ status: String) -> Bool {
         guard !status.isEmpty else { return false }
         let blocked = [
-            "已全额退款", "已全额退还", "已退款", "退款成功", "对方已退还",
+            "退款", "退还", "待支付", "未支付", "待付款", "取消", "失败",
             "交易关闭", "已关闭", "已撤销", "支付失败", "已退回", "等待付款"
         ]
         return blocked.contains { status.contains($0) }
@@ -418,32 +403,18 @@ enum BillCSVImporter {
         guard !candidates.isEmpty else { return nil }
 
         if isRepayment {
-            if let inferred = ReceiptParser.inferPaymentChannel(combinedHint),
-               let hint = inferred.accountHintKey?.lowercased(),
-               let creditMatch = candidates.first(where: { $0.iconKey.lowercased() == hint }) {
-                return creditMatch
-            }
-            if let credit = candidates.first(where: { $0.kind == .credit }) {
-                return credit
-            }
-            return nil
+            let cards = candidates.filter { $0.kind == .credit }
+            let named = cards.filter { combinedHint.contains($0.name) }
+            return named.count == 1 ? named.first : (cards.count == 1 ? cards.first : nil)
         }
-
-        if let inferred = ReceiptParser.inferPaymentChannel(combinedHint),
-           let hint = inferred.accountHintKey?.lowercased(),
-           let matched = candidates.first(where: { $0.iconKey.lowercased() == hint }) {
-            return matched
+        let named = candidates.filter { combinedHint.contains($0.name) }
+        if !named.isEmpty { return named.count == 1 ? named.first : nil }
+        let matching = candidates.filter { account in
+            if combinedHint.contains("提现") { return account.kind == .debit }
+            guard let hint = ReceiptParser.inferPaymentChannel(combinedHint)?.accountHintKey else { return false }
+            return account.iconKey.lowercased() == hint
         }
-        if combinedHint.contains("提现") || combinedHint.contains("银行") {
-            return candidates.first(where: { $0.kind == .debit }) ?? candidates.first
-        }
-        if combinedHint.contains("充值") || combinedHint.contains("零钱") {
-            return candidates.first(where: { $0.iconKey.lowercased() == "wechat" }) ?? candidates.first
-        }
-        if combinedHint.contains("余额宝") || combinedHint.contains("支付宝") {
-            return candidates.first(where: { $0.iconKey.lowercased() == "alipay" }) ?? candidates.first
-        }
-        return candidates.first
+        return matching.count == 1 ? matching.first : nil
     }
 
     private static func mapCategory(
@@ -511,7 +482,7 @@ enum BillCSVImporter {
             throw BillCSVImportError.noActiveCNYAccount
         }
 
-        let records = parseCSVRecords(normalizeLineEndings(text))
+        let records = try checkedRecords(text)
         let detected = try detectSourceAndHeader(in: records)
         let cols = detected.columns
 
@@ -540,10 +511,12 @@ enum BillCSVImporter {
                 if timeRaw.hasPrefix("---") || timeRaw.hasPrefix("共") || timeRaw.hasPrefix("导出") {
                     continue
                 }
+                totalDataRows += 1
                 guard let businessDate = parseBusinessDate(timeRaw) else {
+                    skippedRows.append(BillCSVSkippedRow(id: "skip-\(rowNumber)", rowNumber: rowNumber,
+                                                         summary: timeRaw, reason: "日期无效"))
                     continue
                 }
-                totalDataRows += 1
 
                 let billCategory = cell(row, at: cols.typeOrCategoryIdx)
                 let counterpartyRaw = cell(row, at: cols.counterpartyIdx)
@@ -561,7 +534,7 @@ enum BillCSVImporter {
                     .filter { !$0.isEmpty }
                     .joined(separator: " · ")
 
-                if isExcludedStatus(statusRaw) {
+                if isExcludedStatus(statusRaw) || billCategory.contains("退款") || productRaw.hasPrefix("退款") {
                     skippedRows.append(BillCSVSkippedRow(
                         id: "skip-\(rowNumber)",
                         rowNumber: rowNumber,
@@ -594,63 +567,29 @@ enum BillCSVImporter {
                     throw BillCSVImportError.noActiveCNYAccount
                 }
 
-                if directionRaw == "支出" {
-                    if combinedDesc.contains("信用卡还款") {
-                        if let target = resolveTransferTarget(
-                            primaryAccount: primaryAccount,
-                            isRepayment: true,
-                            combinedHint: combinedDesc,
-                            activeCNY: activeCNY
-                        ) {
-                            ledgerType = .repayment
-                            targetAccountId = target.id
-                        } else {
-                            ledgerType = .expense
-                        }
-                    } else {
-                        ledgerType = .expense
+                let isRepay = combinedDesc.contains("还款")
+                let isTransfer = billCategory.contains("转账") || billCategory.contains("提现")
+                    || combinedDesc.contains("零钱充值") || combinedDesc.contains("零钱提现")
+                    || combinedDesc.contains("转入零钱通") || combinedDesc.contains("零钱通转出")
+                    || (directionRaw != "支出" && directionRaw != "收入" && combinedDesc.contains("余额宝"))
+                if isRepay || isTransfer {
+                    guard directionRaw != "收入",
+                          let target = resolveTransferTarget(primaryAccount: primaryAccount, isRepayment: isRepay,
+                                                             combinedHint: combinedDesc, activeCNY: activeCNY) else {
+                        skippedRows.append(BillCSVSkippedRow(id: "skip-\(rowNumber)", rowNumber: rowNumber,
+                            summary: rowSummary, reason: "内部划转方向或目标不明确，已跳过"))
+                        continue
                     }
+                    ledgerType = isRepay ? .repayment : .transfer
+                    targetAccountId = target.id
+                } else if directionRaw == "支出" {
+                    ledgerType = .expense
                 } else if directionRaw == "收入" {
                     ledgerType = .income
                 } else {
-                    // Neutral / "不计收支" / "/" row: preserve transfers & repayments if target account exists.
-                    let isRepay = combinedDesc.contains("信用卡还款") || combinedDesc.contains("花呗还款")
-                    let isTransfer = combinedDesc.contains("零钱充值")
-                        || combinedDesc.contains("零钱提现")
-                        || combinedDesc.contains("转入零钱通")
-                        || combinedDesc.contains("零钱通转出")
-                        || combinedDesc.contains("余额宝")
-                        || combinedDesc.contains("提现")
-                        || combinedDesc.contains("充值")
-                        || combinedDesc.contains("转账")
-
-                    if isRepay || isTransfer {
-                        if let target = resolveTransferTarget(
-                            primaryAccount: primaryAccount,
-                            isRepayment: isRepay,
-                            combinedHint: "\(combinedDesc) \(paymentMethodRaw)",
-                            activeCNY: activeCNY
-                        ) {
-                            ledgerType = isRepay ? .repayment : .transfer
-                            targetAccountId = target.id
-                        } else {
-                            skippedRows.append(BillCSVSkippedRow(
-                                id: "skip-\(rowNumber)",
-                                rowNumber: rowNumber,
-                                summary: rowSummary,
-                                reason: "不计收支（未匹配到对应目标账户，已跳过）"
-                            ))
-                            continue
-                        }
-                    } else {
-                        skippedRows.append(BillCSVSkippedRow(
-                            id: "skip-\(rowNumber)",
-                            rowNumber: rowNumber,
-                            summary: rowSummary,
-                            reason: "不计收支记录，已跳过"
-                        ))
-                        continue
-                    }
+                    skippedRows.append(BillCSVSkippedRow(id: "skip-\(rowNumber)", rowNumber: rowNumber,
+                        summary: rowSummary, reason: "不计收支记录，已跳过"))
+                    continue
                 }
 
                 let entryId = deterministicId(
@@ -703,10 +642,10 @@ enum BillCSVImporter {
                     duplicateRows.append(draft)
                 } else {
                     readyRows.append(draft)
-                    if ledgerType == .expense, let next = LedgerFormat.safeAdd(totalExpenseCents, amountCents) {
-                        totalExpenseCents = next
-                    } else if ledgerType == .income, let next = LedgerFormat.safeAdd(totalIncomeCents, amountCents) {
-                        totalIncomeCents = next
+                    if ledgerType == .expense {
+                        totalExpenseCents = try LedgerEngine.add(totalExpenseCents, amountCents)
+                    } else if ledgerType == .income {
+                        totalIncomeCents = try LedgerEngine.add(totalIncomeCents, amountCents)
                     }
                     if let currentMin = minDate {
                         if businessDate < currentMin { minDate = businessDate }
@@ -742,7 +681,7 @@ enum BillCSVImporter {
 
     static func commit(
         _ preview: CSVImportPreview,
-        into repository: LedgerRepository = ProbeStore.shared,
+        into repository: LedgerRepository,
         defaultAccountId: String? = nil
     ) throws -> CSVImportCommitReport {
         var liveBook = try repository.ledgerSnapshot()
@@ -765,16 +704,13 @@ enum BillCSVImporter {
                 continue
             }
 
-            let resolvedAccountId: String
-            if let overrideId = defaultAccountId,
-               activeCNY.contains(where: { $0.id == overrideId }) {
-                resolvedAccountId = overrideId
-            } else if activeCNY.contains(where: { $0.id == row.accountId }) {
-                resolvedAccountId = row.accountId
-            } else {
-                resolvedAccountId = activeCNY[0].id
+            // Do not silently redirect a previewed row to a different wallet.
+            let resolvedAccountId = row.accountId
+            guard activeCNY.contains(where: { $0.id == resolvedAccountId }) else {
+                failedCount += 1
+                warnings.append("第 \(row.rowNumber) 行账户已不可用，请重新预览。")
+                continue
             }
-
             var resolvedTargetId = row.targetAccountId
             if row.type == .transfer || row.type == .repayment {
                 if resolvedTargetId == nil || resolvedTargetId == resolvedAccountId
@@ -810,15 +746,14 @@ enum BillCSVImporter {
 
             do {
                 let priced = try LedgerEngine.priced(rawEntry, in: liveBook)
+                let expense = try LedgerEngine.add(importedExpense, priced.type == .expense ? priced.baseCents : 0)
+                let income = try LedgerEngine.add(importedIncome, priced.type == .income ? priced.baseCents : 0)
                 _ = try repository.save(.entry(priced), replacing: nil)
                 liveBook.entries.append(priced)
                 existingIds.insert(priced.id)
                 importedCount += 1
-                if priced.type == .expense, let next = LedgerFormat.safeAdd(importedExpense, priced.baseCents) {
-                    importedExpense = next
-                } else if priced.type == .income, let next = LedgerFormat.safeAdd(importedIncome, priced.baseCents) {
-                    importedIncome = next
-                }
+                importedExpense = expense
+                importedIncome = income
             } catch {
                 failedCount += 1
                 warnings.append("第 \(row.rowNumber) 行写入失败：\(error.localizedDescription)")
@@ -838,7 +773,7 @@ enum BillCSVImporter {
 
     static func importCSV(
         data: Data,
-        into repository: LedgerRepository = ProbeStore.shared,
+        into repository: LedgerRepository,
         defaultAccountId: String? = nil
     ) throws -> CSVImportCommitReport {
         let snapshot = try repository.ledgerSnapshot()
