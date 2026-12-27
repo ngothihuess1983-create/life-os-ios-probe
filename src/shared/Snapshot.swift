@@ -14,18 +14,73 @@ public enum AppGroupResolver {
     public static let defaultGroupId = "group.com.savepoint26.lifeos.probe"
 
     public static func resolve(bundle: Bundle = .main, fileManager: FileManager = .default) -> AppGroupResolution {
-        if let altGroups = bundle.object(forInfoDictionaryKey: "ALTAppGroups") as? [String],
-           let first = altGroups.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
-            let url = fileManager.containerURL(forSecurityApplicationGroupIdentifier: first)
-            return AppGroupResolution(groupId: first, source: "ALTAppGroups", containerURL: url)
+        var candidates: [(groupId: String, source: String)] = []
+
+        if let altGroups = bundle.object(forInfoDictionaryKey: "ALTAppGroups") as? [String] {
+            for raw in altGroups {
+                let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !id.isEmpty { candidates.append((id, "ALTAppGroups")) }
+            }
         }
-        if let altGroup = bundle.object(forInfoDictionaryKey: "ALTAppGroup") as? String,
-           !altGroup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let url = fileManager.containerURL(forSecurityApplicationGroupIdentifier: altGroup)
-            return AppGroupResolution(groupId: altGroup, source: "ALTAppGroup", containerURL: url)
+        if let altGroup = bundle.object(forInfoDictionaryKey: "ALTAppGroup") as? String {
+            let id = altGroup.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !id.isEmpty { candidates.append((id, "ALTAppGroup")) }
         }
-        let url = fileManager.containerURL(forSecurityApplicationGroupIdentifier: defaultGroupId)
-        return AppGroupResolution(groupId: defaultGroupId, source: "default", containerURL: url)
+        for id in appGroupsFromEmbeddedProvision(in: bundle) {
+            candidates.append((id, "mobileprovision"))
+        }
+        if bundle.bundleURL.pathExtension == "appex" {
+            let parentAppURL = bundle.bundleURL
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+            if let parentBundle = Bundle(url: parentAppURL) {
+                for id in appGroupsFromEmbeddedProvision(in: parentBundle) {
+                    candidates.append((id, "parent-mobileprovision"))
+                }
+            }
+        }
+        candidates.append((defaultGroupId, "default"))
+
+        var seen = Set<String>()
+        var firstFallback: AppGroupResolution?
+        for item in candidates where seen.insert(item.groupId).inserted {
+            let url = fileManager.containerURL(forSecurityApplicationGroupIdentifier: item.groupId)
+            let res = AppGroupResolution(groupId: item.groupId, source: item.source, containerURL: url)
+            if url != nil {
+                return res
+            }
+            if firstFallback == nil {
+                firstFallback = res
+            }
+        }
+        return firstFallback ?? AppGroupResolution(groupId: defaultGroupId, source: "default", containerURL: nil)
+    }
+
+    /// Extracts `Entitlements["com.apple.security.application-groups"]` from the
+    /// CMS-signed `embedded.mobileprovision` bundled by sideloaders (iloader,
+    /// SideStore, AltStore, Sideloadly, Xcode) so TeamID-rewritten App Groups
+    /// work automatically even when `ALTAppGroups` is not written to Info.plist.
+    public static func appGroupsFromEmbeddedProvision(in bundle: Bundle) -> [String] {
+        guard let url = bundle.url(forResource: "embedded", withExtension: "mobileprovision"),
+              let data = try? Data(contentsOf: url) else {
+            return []
+        }
+        let openTag = Data("<plist".utf8)
+        let closeTag = Data("</plist>".utf8)
+        guard let start = data.range(of: openTag)?.lowerBound,
+              let end = data.range(of: closeTag, in: start..<data.endIndex)?.upperBound else {
+            return []
+        }
+        let plistData = data.subdata(in: start..<end)
+        guard let obj = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil),
+              let dict = obj as? [String: Any],
+              let entitlements = dict["Entitlements"] as? [String: Any],
+              let groups = entitlements["com.apple.security.application-groups"] as? [String] else {
+            return []
+        }
+        return groups
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 }
 
