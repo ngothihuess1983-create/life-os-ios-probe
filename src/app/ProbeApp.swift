@@ -101,6 +101,14 @@ final class LifeModel: ObservableObject {
             try action()
             reload(sync: true)
             return true
+        } catch let ledgerError as LedgerError {
+            switch ledgerError {
+            case .missingRate: notice = "缺少对应外币汇率，请先在「钱包 → 右上角汇率」配置。"
+            case .overflow: notice = "金额超出安全计算上限，请检查输入数值。"
+            case .invalid: notice = "账单校验未通过（请检查账户是否存在或该期周期账单已入账）。"
+            }
+            reload()
+            return false
         } catch {
             notice = error.localizedDescription
             reload()

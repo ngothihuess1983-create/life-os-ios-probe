@@ -226,6 +226,10 @@ struct LedgerEntryEditor: View {
             }
         } catch LedgerError.missingRate {
             errorMessage = "缺少外币汇率，请先在「钱包 → 右上角汇率」中配置对应汇率"
+        } catch LedgerError.overflow {
+            errorMessage = "金额超出安全计算上限，请检查数值"
+        } catch LedgerError.invalid {
+            errorMessage = "账单校验未通过，请确认转出/转入账户与金额均有效"
         } catch {
             errorMessage = "保存校验失败：\(error.localizedDescription)"
         }
