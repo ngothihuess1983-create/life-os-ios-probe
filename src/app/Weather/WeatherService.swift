@@ -240,9 +240,14 @@ final class WeatherService: ObservableObject {
            let saved = try? JSONDecoder().decode(WeatherCity.self, from: data) {
             selectedCity = saved
         }
+        let expectedModeKey = selectedCity.map { "city:\($0.id)" } ?? "gps"
         if let data = UserDefaults.standard.data(forKey: cacheKey),
            let cached = try? JSONDecoder().decode(WeatherReport.self, from: data) {
-            report = cached
+            if cached.modeKey == expectedModeKey {
+                report = cached
+            } else {
+                UserDefaults.standard.removeObject(forKey: cacheKey)
+            }
         }
     }
 
