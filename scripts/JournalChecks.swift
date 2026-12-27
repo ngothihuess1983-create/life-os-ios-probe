@@ -63,11 +63,15 @@ enum JournalChecks {
         let edit = event("edit", "ledger.entry", ["voided": .bool(false)], entity: "entry:tea", parents: ["base"])
         let other = event("other", "ledger.entry", [:], entity: edit.entityId, parents: ["base"])
         try edit.validateResolution(among: [other, edit])
+        var tea = LedgerFixtures.sample.entries[0]
+        var revived = try LedgerChange.entry(tea).payload()
+        revived["resolved_kind"] = .string("ledger.entry")
         for tombstone in [
             event("void", "record.void", [:], entity: edit.entityId, parents: ["base"]),
             event("merged", "resolve", ["resolved_kind": .string("record.void")],
                   entity: edit.entityId, parents: ["left", "right"]),
-            event("flag", "ledger.entry", ["voided": .bool(true)], entity: edit.entityId, parents: ["base"])
+            event("flag", "ledger.entry", ["voided": .bool(true)], entity: edit.entityId, parents: ["base"]),
+            event("marked", "ledger.entry", ["resolved_kind": .string("record.void")], entity: edit.entityId)
         ] {
             let fork = [other, tombstone, edit]
             try tombstone.validateResolution(among: fork)
@@ -75,7 +79,19 @@ enum JournalChecks {
                 try edit.validateResolution(among: fork)
                 preconditionFailure("An edit revived a void branch")
             } catch JournalError.invalid {}
+            let remote = event("remote", "resolve", revived, entity: edit.entityId,
+                               parents: [edit.eventId, tombstone.eventId])
+            try remote.validateWire()
+            let change = try LedgerChange.decode(kind: remote.effectiveKind, payload: remote.payload)
+            let history = [edit, tombstone, remote]
+            try change.validateProjection { false }
+            do {
+                try change.validateProjection { history.contains(where: \.isVoidBranch) }
+                preconditionFailure("A remote resolve revived a retired void")
+            } catch LedgerError.invalid {}
         }
+        tea.voided = true
+        try LedgerChange.entry(tea).validateProjection { true }
         precondition(JSONValue.string("true").boolValue == nil && JSONValue.int(1).boolValue == nil)
         do {
             try edit.validateResolution(among: [other, same])
@@ -295,7 +311,7 @@ extension JournalChecks {
         malformed["base_cents"] = .int(1)
         reject { try LedgerChange.decode(kind: "ledger.entry", payload: malformed) }
 
-        // 1. Widget spend = legacy P0 facts + live v3 expenses in CNY; nil only when both are silent.
+        // 1. Widget spend combines legacy facts and live expenses only when the total is known.
         let ledgerOnly = try LedgerEngine.daySpend(legacy: nil, entries: sample.entries, day: "2026-12-28")
         let combined = try LedgerEngine.daySpend(legacy: 350, entries: sample.entries, day: "2026-12-28")
         let incomeOnly = try LedgerEngine.daySpend(legacy: nil, entries: sample.entries, day: "2026-12-25")
@@ -313,6 +329,8 @@ extension JournalChecks {
         let mixed = try LedgerEngine.daySpend(legacy: 0, entries: sample.entries + [abroad], day: "2026-12-28")
         precondition(abroad.baseCents == 7200 && mixed == 8850)
         reject { try LedgerEngine.daySpend(legacy: Int.max, entries: sample.entries, day: "2026-12-28") }
+        let overflow = try? LedgerEngine.daySpend(legacy: Int.max, entries: sample.entries, day: "2026-12-28")
+        precondition(overflow == nil)
         var forgedSpend = sample.entries
         forgedSpend[0].baseCents += 1
         reject { try LedgerEngine.daySpend(legacy: nil, entries: forgedSpend, day: "2026-12-28") }
@@ -636,7 +654,14 @@ extension JournalChecks {
         let interrupted = CheckLedger(original, failAt: 2)
         mustFail { try LedgerBackupService.restore(data: data, into: interrupted) }
         precondition(interrupted.ledgerSnapshot() == original)
-        _ = try LedgerBackupService.restore(data: data, into: live)
+        var preview = original
+        preview.versions["account:wx"] = "older-version"
+        do {
+            _ = try LedgerBackupService.restore(data: data, into: live, expectedSnapshot: preview)
+            preconditionFailure("Restored against a stale preview")
+        } catch JournalError.stale {}
+        precondition(live.ledgerSnapshot() == original)
+        _ = try LedgerBackupService.restore(data: data, into: live, expectedSnapshot: original)
         precondition(live.ledgerSnapshot().accounts.first(where: { $0.id == "wx" })?.customPhotoPath == "private-avatar.jpg")
     }
 }
@@ -663,24 +688,50 @@ extension JournalChecks {
             preconditionFailure("Missing search results")
         }
         precondition(first["note"] == nil)
-        for provider in AIProviderPreset.allCases {
+        func checkNotes(_ provider: AIProviderPreset, _ baseURL: String?, local: Bool) throws {
+            precondition(AILedgerEngine.isTrustedLocalEndpoint(preset: provider, baseURL: baseURL) == local)
             func result(_ name: String, _ args: String) throws -> [String: JSONValue] {
                 let response = AILedgerEngine.executeToolLocally(name: name, argumentsJSON: args,
-                    todayKey: today, repository: repo, preset: provider)
-                if provider != .localHub { precondition(!response.resultJSON.contains("private-marker")) }
+                    todayKey: today, repository: repo, preset: provider, baseURL: baseURL)
+                if !local { precondition(!response.resultJSON.contains("private-marker")) }
                 return try JSONDecoder().decode([String: JSONValue].self, from: Data(response.resultJSON.utf8))
             }
             let visible = try result("search_entries", #"{"keyword":"瑞幸"}"#)
             guard case .array(let rows)? = visible["entries"], case .object(let row)? = rows.first else {
                 preconditionFailure("Missing merchant result")
             }
-            let local = provider == .localHub
             precondition(row["note"] == (local ? JSONValue.string("private-marker") : nil))
             let byNote = try result("search_entries", #"{"keyword":"private-marker"}"#)
             let spending = try result("query_spending", #"{"merchant":"private-marker"}"#)
             precondition(byNote["total_matched"] == .int(local ? 1 : 0))
             precondition(spending["expense_count"] == .int(local ? 1 : 0))
         }
+        for provider in AIProviderPreset.allCases {
+            try checkNotes(provider, provider.defaultBaseURL, local: provider == .localHub)
+        }
+        try checkNotes(.localHub, "https://example.invalid/v1", local: false)
+        try checkNotes(.localHub, "https://192.168.1.1.example.invalid", local: false)
+        try checkNotes(.localHub, "https://172.32.0.1", local: false)
+        try checkNotes(.localHub, nil, local: false)
+        try checkNotes(.custom, "https://10.0.0.2", local: false)
+        try checkNotes(.localHub, "https://172.31.0.1:8443/v1", local: true)
+
+        func slot(_ url: String, _ preset: AIProviderPreset = .custom) -> String {
+            guard let key = AILedgerEngine.canonicalEndpointKey(for: preset, baseURL: url)
+            else { preconditionFailure("Missing endpoint key") }
+            return key
+        }
+        let key = slot("HTTPS://EXAMPLE.invalid:8443/Team/V1")
+        precondition(key == slot("https://example.invalid:8443/Team/V1"))
+        precondition(key != slot("https://example.invalid:8443/team/V1"))
+        precondition(key != slot("https://example.invalid:8444/Team/V1"))
+        precondition(key != slot("https://example.invalid:8443/Team/V1", .localHub))
+        precondition(slot("http://10.0.0.2") != slot("https://10.0.0.2"))
+        try AILedgerError.checkKeychainStatus(0)
+        do {
+            try AILedgerError.checkKeychainStatus(-50)
+            preconditionFailure("Ignored failed Keychain status")
+        } catch AILedgerError.keychainFailed(-50) {}
         let upcoming = try call("inspect_upcoming_recurring", #"{"days":30}"#)
         precondition(upcoming["remaining_this_month_count"] == .int(1))
         precondition(upcoming["upcoming_in_horizon_count"] == .int(2))

@@ -212,6 +212,13 @@ public final class ProbeStore: @unchecked Sendable {
             let entities = try String.fetchAll(db, sql: "SELECT DISTINCT entity_id FROM events WHERE kind LIKE 'ledger.%'")
             for entity in entities { try Self.refreshLedger(db, entity: entity, strict: false) }
         }
+        migrator.registerMigration("v4_void_history") { db in
+            // Repair active rows already projected by v3, even if this entity never syncs again.
+            try db.execute(sql: """
+                DELETE FROM ledger_entries
+                WHERE voided=0 AND 'entry:' || id IN (\(Self.visibleVoidsSQL))
+                """)
+        }
         try migrator.migrate(pool)
     }
 
@@ -683,8 +690,8 @@ public final class ProbeStore: @unchecked Sendable {
         var spend: Int? = nil
         if !hidden {
             let legacy = book.value(.expense, day: day)
-            // A ledger read or overflow must not freeze smoke/sleep widgets; legacy P0/P1 spend survives.
-            spend = (try? LedgerEngine.daySpend(legacy: legacy, entries: ledgerSnapshot().entries, day: day)) ?? legacy
+            // An unreadable or overflowing total is unknown. Still publish smoke and sleep.
+            spend = try? LedgerEngine.daySpend(legacy: legacy, entries: ledgerSnapshot().entries, day: day)
         }
         let snapshot = WidgetSnapshot(
             updatedAtMs: Int64(now.timeIntervalSince1970 * 1000),
@@ -776,6 +783,14 @@ extension ProbeStore: LedgerRestoreRepository {
         try dbPool.read { db in try Self.snapshot(db) }
     }
 
+    // A resolve can retire a void head, but never the void itself. Match JSON booleans only.
+    private static let visibleVoidsSQL = """
+        SELECT e.entity_id FROM events e
+        JOIN sync_cursors c ON e.origin_id = c.origin_id AND e.origin_seq <= c.received_seq
+        WHERE (e.kind = 'record.void' OR json_extract(e.payload, '$.resolved_kind') = 'record.void'
+               OR json_type(e.payload, '$.voided') = 'true')
+        """
+
     // Never choose a winner by timestamp. The original heads remain available to Journal.resolve.
     // Local writes stay strict and roll back. Remote/migrated history that cannot be projected keeps
     // its event and leaves the row absent, exactly like an unresolved conflict.
@@ -799,6 +814,10 @@ extension ProbeStore: LedgerRestoreRepository {
         do {
             let change = try LedgerChange.decode(kind: event.effectiveKind, payload: event.payload)
             guard change.entityId == entity, SyncEvent.validID(id) else { throw LedgerError.invalid }
+            try change.validateProjection {
+                try String.fetchOne(db, sql: visibleVoidsSQL + " AND e.entity_id = ? LIMIT 1",
+                                    arguments: [entity]) != nil
+            }
             let body = try encodeJSON(change.payload())
             // A CHECK failure aborts only this statement; the surrounding transaction stays usable.
             try db.execute(sql: "INSERT INTO \(table)(id,event_id,body) VALUES (?,?,?)",

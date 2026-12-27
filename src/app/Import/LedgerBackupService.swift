@@ -430,9 +430,11 @@ enum LedgerBackupService {
     // any corruption or invariant violation leaves the original database 100% untouched.
     static func restore(
         data: Data,
-        into repository: LedgerRepository
+        into repository: LedgerRepository,
+        expectedSnapshot: LedgerSnapshot? = nil
     ) throws -> BackupRestoreResult {
         let liveSnapshot = try repository.ledgerSnapshot()
+        if let expectedSnapshot, expectedSnapshot != liveSnapshot { throw JournalError.stale }
         let report = inspect(data: data, against: liveSnapshot)
         guard report.schemaVersion != nil else { throw LedgerBackupError.corruptedJSON("JSON") }
         guard report.checksumVerified else {

@@ -156,56 +156,74 @@ enum AIConfigurationStore {
 enum AIKeychainStore {
     private static let service = "com.savepoint26.lifeos.probe.ai"
 
-    private static func accountKey(for preset: AIProviderPreset) -> String {
-        "ai_api_key_" + preset.rawValue
-    }
-
-    static func saveKey(_ apiKey: String, for preset: AIProviderPreset) {
-        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            clearKey(for: preset)
-            return
-        }
-        let query: [String: Any] = [
+    private static func query(for preset: AIProviderPreset, baseURL: String) throws -> [String: Any] {
+        // A preset-only legacy item has no verifiable endpoint. Never reuse it as a fallback.
+        guard let key = AILedgerEngine.canonicalEndpointKey(for: preset, baseURL: baseURL)
+        else { throw AILedgerError.missingBaseURL }
+        return [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: accountKey(for: preset)
+            kSecAttrAccount as String: "ai_api_key_" + key
         ]
+    }
+
+    static func saveKey(_ apiKey: String, for preset: AIProviderPreset, baseURL: String) throws {
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            try clearKey(for: preset, baseURL: baseURL)
+            return
+        }
+        let item = try query(for: preset, baseURL: baseURL)
         let values: [String: Any] = [
             kSecValueData as String: Data(trimmed.utf8),
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
-        if SecItemUpdate(query as CFDictionary, values as CFDictionary) == errSecItemNotFound {
-            let item = query.merging(values) { _, new in new }
-            SecItemAdd(item as CFDictionary, nil)
+        let status = SecItemUpdate(item as CFDictionary, values as CFDictionary)
+        if status == errSecItemNotFound {
+            let newItem = item.merging(values) { _, new in new }
+            try AILedgerError.checkKeychainStatus(SecItemAdd(newItem as CFDictionary, nil))
+        } else {
+            try AILedgerError.checkKeychainStatus(status)
         }
     }
 
-    static func loadKey(for preset: AIProviderPreset) -> String {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: accountKey(for: preset),
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
+    static func loadKey(for preset: AIProviderPreset, baseURL: String) -> String {
+        guard var item = try? query(for: preset, baseURL: baseURL) else { return "" }
+        item[kSecReturnData as String] = true
+        item[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &out)
+        let status = SecItemCopyMatching(item as CFDictionary, &out)
         guard status == errSecSuccess, let data = out as? Data else { return "" }
         return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    static func hasKey(for preset: AIProviderPreset, baseURL: String) -> Bool {
+        !loadKey(for: preset, baseURL: baseURL).isEmpty
+    }
+
+    static func clearKey(for preset: AIProviderPreset, baseURL: String) throws {
+        let item = try query(for: preset, baseURL: baseURL)
+        let status = SecItemDelete(item as CFDictionary)
+        if status != errSecItemNotFound { try AILedgerError.checkKeychainStatus(status) }
+    }
+
+    // Compatibility for settings that persist the configuration before saving the key.
+    static func loadKey(for preset: AIProviderPreset) -> String {
+        loadKey(for: preset, baseURL: AIConfigurationStore.load(for: preset).baseURL)
     }
 
     static func hasKey(for preset: AIProviderPreset) -> Bool {
         !loadKey(for: preset).isEmpty
     }
 
-    static func clearKey(for preset: AIProviderPreset) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: accountKey(for: preset)
-        ]
-        SecItemDelete(query as CFDictionary)
+    @discardableResult
+    static func saveKey(_ apiKey: String, for preset: AIProviderPreset) -> Result<Void, Error> {
+        Result { try saveKey(apiKey, for: preset, baseURL: AIConfigurationStore.load(for: preset).baseURL) }
+    }
+
+    @discardableResult
+    static func clearKey(for preset: AIProviderPreset) -> Result<Void, Error> {
+        Result { try clearKey(for: preset, baseURL: AIConfigurationStore.load(for: preset).baseURL) }
     }
 }
 
@@ -214,10 +232,15 @@ enum AILedgerError: LocalizedError, Sendable {
     case insecureEndpoint(String)
     case missingModelName
     case missingAPIKey(String)
+    case keychainFailed(Int32)
     case httpError(Int, String)
     case invalidResponse(String)
     case toolLoopExceeded
     case invalidAction(String)
+
+    static func checkKeychainStatus(_ status: Int32) throws {
+        guard status == errSecSuccess else { throw AILedgerError.keychainFailed(status) }
+    }
 
     var errorDescription: String? {
         switch self {
@@ -229,6 +252,8 @@ enum AILedgerError: LocalizedError, Sendable {
             return "请先填写模型名称（Model）。"
         case .missingAPIKey(let provider):
             return "请先为「\(provider)」配置 API Key（仅存本机 Keychain）。"
+        case .keychainFailed(let status):
+            return "本机 Keychain 操作失败（\(status)）。"
         case .httpError(let status, let detail):
             if status == 401 || status == 403 {
                 return "接口鉴权失败（HTTP \(status)），请检查 Keychain 中的 API Key 是否有效。"
@@ -439,6 +464,21 @@ enum AILedgerEngine {
         let endpoint = root.lowercased().hasSuffix("/chat/completions") ? root : root + "/chat/completions"
         guard let url = URL(string: endpoint), url.host == host else { throw AILedgerError.missingBaseURL }
         return url
+    }
+
+    static func canonicalEndpointKey(for preset: AIProviderPreset, baseURL: String) -> String? {
+        guard let url = try? resolveCompletionsURL(from: baseURL),
+              var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        parts.scheme = url.scheme?.lowercased()
+        parts.host = url.host?.lowercased()
+        guard let endpoint = parts.string else { return nil }
+        return preset.rawValue + "|" + endpoint
+    }
+
+    static func isTrustedLocalEndpoint(preset: AIProviderPreset?, baseURL: String?) -> Bool {
+        guard preset == .localHub, let baseURL,
+              let url = try? resolveCompletionsURL(from: baseURL), let host = url.host else { return false }
+        return isPrivateLANHost(host)
     }
 
     private static func toolDefinitions() -> [AIWireToolSpec] {
@@ -667,10 +707,11 @@ enum AILedgerEngine {
         todayKey: String,
         repository: LedgerRepository,
         autoCommitConfirmed: Bool = false,
-        preset: AIProviderPreset? = nil
+        preset: AIProviderPreset? = nil,
+        baseURL: String? = nil
     ) -> (resultJSON: String, summary: AIToolExecutionSummary, pendingAction: PendingAIAction?) {
         // An unspecified caller gets the public view, including for keyword matching.
-        let includeNotes = preset == .localHub
+        let includeNotes = isTrustedLocalEndpoint(preset: preset, baseURL: baseURL)
         func failure(_ message: String) -> (String, AIToolExecutionSummary, PendingAIAction?) {
             (encodeToolJSON(.object(["error": .string(message)])),
              AIToolExecutionSummary(id: UUID().uuidString, toolName: name, title: "工具执行失败", detail: message), nil)
@@ -1196,7 +1237,7 @@ enum AILedgerEngine {
             throw AILedgerError.missingModelName
         }
         let endpointURL = try resolveCompletionsURL(from: config.baseURL)
-        let resolvedKey = (apiKeyOverride ?? AIKeychainStore.loadKey(for: config.preset))
+        let resolvedKey = (apiKeyOverride ?? AIKeychainStore.loadKey(for: config.preset, baseURL: config.baseURL))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard resolvedKey.rangeOfCharacter(from: .controlCharacters) == nil else {
             throw AILedgerError.invalidAction("密钥包含无效字符")
@@ -1283,7 +1324,8 @@ enum AILedgerEngine {
                     todayKey: todayKey,
                     repository: repository,
                     autoCommitConfirmed: false,
-                    preset: config.preset
+                    preset: config.preset,
+                    baseURL: config.baseURL
                 )
                 collectedSummaries.append(outcome.summary)
                 if let pending = outcome.pendingAction {
@@ -1311,7 +1353,7 @@ enum AILedgerEngine {
             throw AILedgerError.missingModelName
         }
         let endpointURL = try resolveCompletionsURL(from: config.baseURL)
-        let resolvedKey = (apiKeyOverride ?? AIKeychainStore.loadKey(for: config.preset))
+        let resolvedKey = (apiKeyOverride ?? AIKeychainStore.loadKey(for: config.preset, baseURL: config.baseURL))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard resolvedKey.rangeOfCharacter(from: .controlCharacters) == nil else {
             throw AILedgerError.invalidAction("密钥包含无效字符")

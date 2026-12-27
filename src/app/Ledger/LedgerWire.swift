@@ -9,7 +9,8 @@ extension JSONValue {
 
 extension SyncEvent {
     var isVoidBranch: Bool {
-        fact == .void || effectiveKind == "record.void" || payload["voided"]?.boolValue == true
+        kind == "record.void" || payload["resolved_kind"]?.stringValue == "record.void"
+            || payload["voided"]?.boolValue == true
     }
 
     func validateResolution(among heads: [SyncEvent]) throws {
@@ -21,6 +22,13 @@ extension SyncEvent {
 }
 
 extension LedgerChange {
+    // Only live entries need a history lookup. A valid void row remains useful for backup.
+    func validateProjection(hasVisibleVoid: () throws -> Bool) throws {
+        if case .entry(let entry) = self, !entry.voided, try hasVisibleVoid() {
+            throw LedgerError.invalid
+        }
+    }
+
     var kind: String {
         switch self {
         case .account: "ledger.account"

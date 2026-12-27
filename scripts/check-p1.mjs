@@ -301,13 +301,17 @@ function migrated() {
     db.exec(sql('CREATE TABLE accounts'));
     return db;
 }
-function projectEvent(db, event) {
+function insertEvent(db, event) {
     const {event_id, origin_id, origin_seq, entity_id, parents, kind, occurred_at, timezone, payload} = event;
+    db.prepare(sql('INSERT INTO events')).run(event_id, origin_id, origin_seq, entity_id,
+        JSON.stringify(parents), kind, occurred_at, timezone, JSON.stringify(payload));
+}
+function projectEvent(db, event) {
+    const {event_id, origin_id, origin_seq, entity_id, payload} = event;
+    insertEvent(db, event);
     const [prefix, id] = entity_id.split(':');
     const table = Object.keys(tables).find(t => tables[t] === prefix);
     const body = JSON.stringify(payload);
-    db.prepare(sql('INSERT INTO events')).run(event_id, origin_id, origin_seq, entity_id,
-        JSON.stringify(parents), kind, occurred_at, timezone, body);
     db.prepare('DELETE FROM ' + table + ' WHERE id=?').run(id);
     db.prepare('INSERT INTO ' + table + '(id,event_id,body) VALUES (?,?,?)').run(id, event_id, body);
     db.prepare('UPDATE sync_cursors SET received_seq=? WHERE origin_id=?').run(origin_seq,origin_id);
@@ -461,7 +465,7 @@ test('widget v3 spend unification combines CNY base_cents with legacy spend safe
     function checkWidgetSpend(storeSrc, engineSrc) {
         const daySpendBlock = engineSrc.match(/static func daySpend\([\s\S]*?\n    \}/)?.[0] ?? '';
         assert(storeSrc.includes('if !hidden {'));
-        assert(storeSrc.includes('LedgerEngine.daySpend(legacy: legacy, entries: ledgerSnapshot().entries, day: day)'));
+        assert.match(storeSrc, /spend = try\? LedgerEngine\.daySpend\(legacy: legacy, entries: ledgerSnapshot\(\)\.entries, day: day\)\s*\}\s*let snapshot = WidgetSnapshot/);
         assert(storeSrc.includes('todaySpendCents: spend'));
         assert(daySpendBlock.includes('static func daySpend(legacy: Int?, entries: [LedgerEntry], day: String) throws -> Int?'));
         assert(daySpendBlock.includes('Int(exactly: ledger.expenseCents)'));
@@ -469,6 +473,7 @@ test('widget v3 spend unification combines CNY base_cents with legacy spend safe
     }
     checkWidgetSpend(store, engine);
     assert.throws(() => checkWidgetSpend(store.replace('LedgerEngine.daySpend(', 'legacyOnly('), engine));
+    assert.throws(() => checkWidgetSpend(store.replace('ledgerSnapshot().entries, day: day)', 'ledgerSnapshot().entries, day: day) ?? legacy'), engine));
     assert.throws(() => checkWidgetSpend(store.replace('if !hidden {', 'if true {'), engine));
     assert.throws(() => checkWidgetSpend(store, engine.replace('Int(exactly: ledger.expenseCents)', 'Int(ledger.expenseCents)')));
     assert.throws(() => checkWidgetSpend(store, engine.replace('legacy.addingReportingOverflow(cents)', '(legacy + cents, false)')));
@@ -706,6 +711,12 @@ test('M3 CSV cross-encoding fixture, transaction and fallback identities, intege
 });
 
 test('M3 SHA-256, single restore transaction and SQLite rollback on a late broken entry', () => {
+    checkMutations(backup, code => {
+        assert.match(code, /expectedSnapshot: LedgerSnapshot\? = nil\s*\) throws -> BackupRestoreResult \{\s*let liveSnapshot = try repository\.ledgerSnapshot\(\)\s*if let expectedSnapshot, expectedSnapshot != liveSnapshot \{ throw JournalError\.stale \}/);
+        assert(code.includes('try atomic.applyRestore(plannedSteps, expected: liveSnapshot)'));
+    }, [['expectedSnapshot != liveSnapshot', 'expectedSnapshot == liveSnapshot'],
+        ['throw JournalError.stale', 'throw JournalError.invalid'], ['expected: liveSnapshot', 'expected: simulated']]);
+    requireWithMutations(journalChecks, ['expectedSnapshot: preview', 'Restored against a stale preview', 'expectedSnapshot: original']);
     requireWithMutations(backup,['SHA256.hash(data: data)','checksumVerified = actualHash == envelope.checksumSHA256.lowercased()',
         'guard report.checksumVerified','guard report.isValid','try atomic.applyRestore','values.isExcludedFromBackup = true']);
     assert(!backup.includes('repository.save('));
@@ -748,13 +759,27 @@ function checkMutations(source, verify, changes) {
     }
 }
 
+const visibleVoids = sql('SELECT e.entity_id FROM events e');
+const entityVoids = visibleVoids + store.match(/sql: visibleVoidsSQL \+ "([^"]+)"/)[1];
+
+// Replay the projection boundary with the app's head and history queries, keeping the event log intact.
+function refreshEntry(db, entity) {
+    db.prepare('DELETE FROM ledger_entries WHERE id=?').run(entity.slice('entry:'.length));
+    const heads = db.prepare(sql('WITH visible')).all({'?1':entity});
+    if (heads.length !== 1) return;
+    const head = heads[0], body = JSON.parse(head.payload);
+    if (!body.voided && db.prepare(entityVoids).get(entity)) return;
+    db.prepare('INSERT INTO ledger_entries(id,event_id,body) VALUES (?,?,?)').run(body.id, head.event_id, head.payload);
+}
+
 test('B1 conflict resolution keeps void heads visible and rejects resurrection', t => {
     const wire = read('src/app/Ledger/LedgerWire.swift');
     checkMutations(wire, code => {
-        assert.match(code, /fact == \.void \|\| effectiveKind == "record\.void" \|\| payload\["voided"\]\?\.boolValue == true/);
+        assert.match(code, /kind == "record\.void" \|\| payload\["resolved_kind"\]\?\.stringValue == "record\.void"\s*\|\| payload\["voided"\]\?\.boolValue == true/);
+        assert.match(code, /if case \.entry\(let entry\) = self, !entry\.voided, try hasVisibleVoid\(\) \{\s*throw LedgerError\.invalid/);
         assert.match(code, /if !isVoidBranch && heads\.contains\(where: \{ \$0\.isVoidBranch \}\) \{\s*throw JournalError\.invalid/);
     }, [['|| payload["voided"]', '&& payload["voided"]'], ['!isVoidBranch &&', 'isVoidBranch &&'],
-        ['heads.contains(where:', 'heads.allSatisfy(']]);
+        ['heads.contains(where:', 'heads.allSatisfy('], ['try hasVisibleVoid()', 'false']]);
     checkMutations(store, code => {
         assert.match(code, /func resolve\([^{]+\{\s*try selection\.validateResolution\(among: heads\)[^}]*try dbPool\.write[^}]*insertLocalEvent\(db, resolutionHeads: heads, kind: "resolve"/);
         assert.match(code, /if kind == "resolve" \{[^}]*guard let resolutionHeads, Set\(resolutionHeads\) == Set\(heads\) else \{ throw JournalError\.invalid/);
@@ -791,18 +816,114 @@ test('B1 conflict resolution keeps void heads visible and rejects resurrection',
     }
     const merge = {...events[1], event_id:'merged', origin_seq:3, parents:['m2','void'], kind:'resolve',
         payload:{...tombstone.payload, resolved_kind:'record.void'}};
-    function checkProjection(event) {
+    function checkProjection(event, expected) {
         db.exec('SAVEPOINT merge');
         try {
-            projectEvent(db, event);
+            insertEvent(db, event);
+            db.exec("UPDATE sync_cursors SET received_seq=3 WHERE origin_id='phone'");
+            refreshEntry(db, event.entity_id);
             assert.deepEqual(select(heads).map(r => r.event_id), ['merged']);
-            assert.equal(db.prepare('SELECT voided FROM ledger_entries WHERE id=?').get('tea').voided, 1);
+            assert.equal(db.prepare('SELECT voided FROM ledger_entries WHERE id=?').get('tea')?.voided, expected);
         } finally { db.exec('ROLLBACK TO merge; RELEASE merge'); }
     }
-    checkProjection(merge);
-    assert.throws(() => checkProjection({...merge, payload:{...events[1].payload, resolved_kind:'ledger.entry'}}),
-        {code:'ERR_ASSERTION'});
+    checkProjection(merge, 1);
+    checkProjection({...merge, payload:{...events[1].payload, resolved_kind:'ledger.entry'}}, undefined);
     assert.equal(select(heads).length, 2);
+});
+
+test('remote resolves cannot erase visible void history across Hub pages or a v3 upgrade', async t => {
+    const hubURL = new URL('../../hub/src/', import.meta.url);
+    if (!existsSync(new URL('sync.mjs', hubURL))) return t.skip('sibling Hub unavailable');
+    const {sync, PAGE_SIZE} = await import(new URL('sync.mjs', hubURL));
+    const {Store} = await import(new URL('store.mjs', hubURL));
+    const hub = new Store(':memory:'), db = migrated();
+    t.after(() => { hub.db.close(); db.close(); });
+    checkMutations(store, code => {
+        const refresh = code.slice(code.indexOf('private static func refreshLedger'), code.indexOf('private static func snapshot('));
+        assert.match(refresh, /DELETE FROM [\s\S]+try change\.validateProjection \{\s*try String\.fetchOne\(db, sql: visibleVoidsSQL \+ " AND e\.entity_id = \? LIMIT 1",\s*arguments: \[entity\]\) != nil\s*\}\s*let body = try encodeJSON/);
+        assert.match(refresh, /catch \{\s*if strict \{ throw error \}\s*return/);
+        assert.match(code, /for entity in changedEntities\.sorted\(\) \{ try Self\.refreshLedger\(db, entity: entity, strict: false\)/);
+    }, [['try change.validateProjection', 'if false'], ['arguments: [entity]) != nil', 'arguments: [id]) != nil'],
+        ['for entity in changedEntities.sorted()', 'for entity in []']]);
+    requireWithMutations(journalChecks, ['try remote.validateWire()', 'A remote resolve revived a retired void']);
+
+    const {add, events} = stream();
+    const markers = [
+        ['direct', 'record.void', {}],
+        ['resolved', 'resolve', {resolved_kind:'record.void'}],
+        ['boolean', 'ledger.entry', {voided:true}]
+    ];
+    for (const [id, kind, payload] of markers) {
+        const data = entry(id, 'expense', 900);
+        add('ledger_entries', data);
+        const base = events.at(-1).event_id;
+        add('ledger_entries', data);
+        const edit = events.at(-1).event_id;
+        const parents = [base];
+        if (kind === 'resolve') {
+            parents.length = 0;
+            for (let i = 0; i < 2; ++i) {
+                add('ledger_entries', data);
+                events.at(-1).parents = [base];
+                parents.push(events.at(-1).event_id);
+            }
+        }
+        add('ledger_entries', data);
+        const marker = events.at(-1);
+        Object.assign(marker, {kind, payload, parents});
+        add('ledger_entries', {...data, resolved_kind:'ledger.entry'});
+        Object.assign(events.at(-1), {kind:'resolve', parents:[edit, marker.event_id]});
+    }
+    while (events.length < PAGE_SIZE) add('ledger_entries', entry('normal', 'expense', 100));
+    for (const [id] of markers) add('ledger_entries', entry(id, 'expense', 950));
+    add('ledger_entries', entry('later', 'expense', 200));
+    events.at(-1).parents = ['gap'];
+    for (const batch of [events.slice(0, PAGE_SIZE), events.slice(PAGE_SIZE)]) {
+        sync(hub, {version:1, replica:'phone', have:{}, events:batch});
+    }
+    let cursor = 0;
+    for (const more of [true, false]) {
+        const {response} = sync(hub, {version:1, replica:'reader', have:{phone:cursor}, events:[]});
+        assert.equal(response.more, more);
+        db.exec('BEGIN');
+        for (const event of response.events) {
+            assert.equal(event.origin_seq, ++cursor);
+            insertEvent(db, event);
+        }
+        db.prepare("UPDATE sync_cursors SET received_seq=? WHERE origin_id='phone'").run(cursor);
+        for (const entity of new Set(response.events.map(e => e.entity_id))) refreshEntry(db, entity);
+        db.exec('COMMIT');
+        assert.equal(db.prepare('SELECT count(*) AS n FROM events').get().n, cursor);
+        assert.equal(db.prepare('SELECT expense_cents FROM ledger_daily').get().expense_cents, more ? 100 : 300);
+        for (const [id] of markers) {
+            const heads = db.prepare(sql('WITH visible')).all({'?1':'entry:' + id});
+            assert.deepEqual(heads.map(h => h.kind), [more ? 'resolve' : 'ledger.entry']);
+            assert.equal(db.prepare('SELECT id FROM ledger_entries WHERE id=?').get(id), undefined);
+        }
+    }
+    assert.equal(cursor, events.length);
+    // Simulate stale v3 rows, plus a void still behind a gap in a different origin.
+    db.exec("INSERT INTO ledger_entries(id,event_id,body) SELECT substr(entity_id,7),event_id,payload FROM events WHERE json_extract(payload,'$.resolved_kind')='ledger.entry'");
+    const late = {...events.at(-1), origin_id:'hub'};
+    insertEvent(db, {...late, event_id:'num', origin_seq:1, parents:[], payload:{voided:1}});
+    insertEvent(db, {...late, event_id:'gap', origin_seq:3, parents:['str'], kind:'record.void'});
+    checkMutations(entityVoids, query => {
+        const lookup = db.prepare(query);
+        for (const [id] of markers) assert(lookup.get('entry:' + id));
+        assert.equal(lookup.get('entry:later'), undefined);
+    }, [["e.kind = 'record.void'", '0'], ["'$.resolved_kind'", "'$.ignored'"],
+        ["'$.voided'", "'$.ignored'"], ['e.origin_seq <= c.received_seq', '1'],
+        ["json_type(e.payload, '$.voided') = 'true'", "json_extract(e.payload, '$.voided') = 1"]]);
+    const repair = sql('DELETE FROM ledger_entries').replace('\\(Self.visibleVoidsSQL)', visibleVoids);
+    assert.equal(db.prepare(repair).run().changes, 3);
+    assert.equal(db.prepare('SELECT expense_cents FROM ledger_daily').get().expense_cents, 300);
+    insertEvent(db, {...late, event_id:'str', origin_seq:2, parents:['num'], payload:{voided:'true'}});
+    db.exec("UPDATE sync_cursors SET received_seq=2 WHERE origin_id='hub'");
+    assert.equal(db.prepare(entityVoids).get('entry:later'), undefined);
+    db.exec("UPDATE sync_cursors SET received_seq=3 WHERE origin_id='hub'");
+    assert.deepEqual(db.prepare(sql('WITH visible')).all({'?1':'entry:later'}).map(h => h.event_id), [late.event_id]);
+    refreshEntry(db, 'entry:later');
+    assert.equal(db.prepare('SELECT expense_cents FROM ledger_daily').get().expense_cents, 100);
 });
 
 test('B1 same-image shortcut, picker and reviewed expense share one atomic v3 claim', t => {
@@ -886,17 +1007,46 @@ test('B1 AI validates before saving, clears old host keys and sessions, limits n
         assert.match(save, /static func save\(_ config: AIConfiguration\) -> Bool/);
         assert.match(save, /resolveCompletionsURL\(from: config.baseURL\)\) != nil else \{ return false \}\s*UserDefaults\.standard\.set/);
         assert.match(save, /forKey: temperatureKey\)\s*return true/);
-        assert.match(code, /let outcome = executeToolLocally\([^)]*preset: config\.preset/);
+        assert.match(code, /let outcome = executeToolLocally\([^)]*preset: config\.preset,\s*baseURL: config\.baseURL\s*\)/);
+        assert.match(code, /guard preset == \.localHub, let baseURL,\s*let url = try\? resolveCompletionsURL\(from: baseURL\), let host = url\.host else \{ return false \}\s*return isPrivateLANHost\(host\)/);
         const search = code.slice(code.indexOf('case "search_entries":'), code.indexOf('case "inspect_upcoming_recurring":'));
         assert.match(search, /if includeNotes \{ item\["note"\] = \.string\(entry.note\) \}/);
         assert.doesNotMatch(search, /"note"\s*:/);
     }, [['return false }\n        UserDefaults.standard.set', 'return true }\n        UserDefaults.standard.set'],
         ['preset: config.preset', 'preset: .localHub'], ['if includeNotes {', 'if true {'],
+        ['return isPrivateLANHost(host)', 'return true'], ['guard preset == .localHub', 'guard true'],
         ['"source": .string(entry.source)', '"note": .string(entry.note)']]);
     requireWithMutations(ai, ['case .localHub: return "http://192.168.1.100:8787/v1"', 'preset: AIProviderPreset? = nil',
-        'let includeNotes = preset == .localHub', 'includeNotes && entry.note.lowercased()', 'includeNotes && $0.note.lowercased()']);
+        'let includeNotes = isTrustedLocalEndpoint(preset: preset, baseURL: baseURL)',
+        'includeNotes && entry.note.lowercased()', 'includeNotes && $0.note.lowercased()']);
     requireWithMutations(journalChecks, ['!AIConfigurationStore.save(invalid)', 'for provider in AIProviderPreset.allCases',
+        'try checkNotes(.localHub, "https://example.invalid/v1", local: false)', 'try checkNotes(.localHub, nil, local: false)',
         'first["note"] == nil', 'row["note"] == (local ?', 'byNote["total_matched"]', 'spending["expense_count"]']);
+});
+
+test('AI keys bind to preset and case-sensitive endpoint, with checked writes and deletes', () => {
+    checkMutations(ai, code => {
+        const key = code.slice(code.indexOf('static func canonicalEndpointKey'), code.indexOf('static func isTrustedLocalEndpoint'));
+        assert.match(key, /resolveCompletionsURL\(from: baseURL\)[\s\S]*parts\.scheme = url\.scheme\?\.lowercased\(\)\s*parts\.host = url\.host\?\.lowercased\(\)\s*guard let endpoint = parts\.string else \{ return nil \}\s*return preset\.rawValue \+ "\|" \+ endpoint\s*\}/);
+        const storage = code.slice(code.indexOf('enum AIKeychainStore'), code.indexOf('enum AILedgerError'));
+        assert.match(storage, /canonicalEndpointKey\(for: preset, baseURL: baseURL\)[\s\S]*kSecAttrAccount as String: "ai_api_key_" \+ key/);
+        assert.equal(storage.match(/try\?? query\(for: preset, baseURL: baseURL\)/g)?.length, 3);
+        assert.equal(code.match(/AIKeychainStore\.loadKey\(for: config\.preset, baseURL: config\.baseURL\)/g)?.length, 2);
+        assert.match(storage, /let status = SecItemUpdate\([^\n]+\s*if status == errSecItemNotFound \{[^]*?try AILedgerError\.checkKeychainStatus\(SecItemAdd\([^\n]+\s*\} else \{\s*try AILedgerError\.checkKeychainStatus\(status\)/);
+        assert.match(storage, /let status = SecItemDelete\([^\n]+\s*if status != errSecItemNotFound \{ try AILedgerError\.checkKeychainStatus\(status\)/);
+        assert.match(code, /guard status == errSecSuccess else \{ throw AILedgerError\.keychainFailed\(status\) \}/);
+    }, [['from: baseURL),\n              var parts', 'from: baseURL.lowercased()),\n              var parts'],
+        ['parts.host =', 'parts.port = nil\n        parts.host ='], ['+ endpoint\n', '+ endpoint.lowercased()\n'],
+        ['"ai_api_key_" + key', 'preset.rawValue'], ['try query(for: preset, baseURL: baseURL)', 'try query(for: preset, baseURL: preset.defaultBaseURL)'],
+        ['AIKeychainStore.loadKey(for: config.preset, baseURL: config.baseURL)', 'AIKeychainStore.loadKey(for: config.preset)'],
+        ['try AILedgerError.checkKeychainStatus(SecItemAdd', 'try ignore(SecItemAdd'],
+        ['try AILedgerError.checkKeychainStatus(status)', 'return'], ['if status != errSecItemNotFound', 'if false'],
+        ['throw AILedgerError.keychainFailed(status)', 'return']]);
+    requireWithMutations(ai, ['case keychainFailed(Int32)', 'try clearKey(for: preset, baseURL: baseURL)',
+        'func saveKey(_ apiKey: String, for preset: AIProviderPreset, baseURL: String) throws',
+        'func clearKey(for preset: AIProviderPreset, baseURL: String) throws']);
+    requireWithMutations(journalChecks, ['key != slot("https://example.invalid:8443/team/V1")',
+        'key != slot("https://example.invalid:8444/Team/V1")', 'catch AILedgerError.keychainFailed(-50)']);
 });
 
 test('B1 mood edits unlock on revision even at equal counts and changed sleep drops stale stages', () => {
@@ -922,6 +1072,14 @@ test('B1 mood edits unlock on revision even at equal counts and changed sleep dr
 
 test('B1 weather binds cache to location, cancels pending waits and pool releases gestures and flags overflow', () => {
     const weather = read('src/app/Weather/WeatherService.swift');
+    const cold = weather.slice(weather.indexOf('manager.delegate = bridge'), weather.indexOf('var isWeatherNetworkEnabled'));
+    checkMutations(cold, code => {
+        assert.match(code, /selectedCity = saved\s*\}\s*let expectedModeKey = selectedCity\.map \{ "city:\\\(\$0\.id\)" \} \?\? "gps"/);
+        assert.match(code, /let cached = try\? JSONDecoder\(\)\.decode\(WeatherReport\.self, from: data\) \{\s*if cached\.modeKey == expectedModeKey \{\s*report = cached\s*\} else \{\s*UserDefaults\.standard\.removeObject\(forKey: cacheKey\)\s*\}/);
+        assert.equal(code.match(/report = cached/g)?.length, 1);
+    }, [['selectedCity = saved', 'selectedCity = nil'], ['"gps"', '"city"'],
+        ['cached.modeKey == expectedModeKey', 'true'], ['cached.modeKey == expectedModeKey', 'cached.modeKey == nil || cached.modeKey == expectedModeKey'],
+        ['UserDefaults.standard.removeObject(forKey: cacheKey)', 'report = cached']]);
     checkMutations(weather, code => {
         assert.match(code, /if let existing = report,\s*existing.modeKey == currentModeKey,[^{}]*< cacheTTL/);
         assert.match(code, /if !enabled \{\s*refreshGen &\+= 1\s*refreshTask\?\.cancel\(\)\s*refreshTask = nil\s*cancelPendingLocationWaits\(\)\s*loading = false/);
