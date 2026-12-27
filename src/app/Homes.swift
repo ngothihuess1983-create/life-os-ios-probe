@@ -74,7 +74,12 @@ struct LedgerHome: View {
 
                 HStack(spacing: 12) {
                     Button {
-                        model.ledgerEditor = LedgerEntryRoute(entry: nil, defaultAccountId: nil, defaultDate: date)
+                        model.ledgerEditor = LedgerEntryRoute(
+                            entry: nil,
+                            expectedVersion: nil,
+                            defaultAccountId: nil,
+                            defaultDate: date
+                        )
                     } label: {
                         Label("记一笔", systemImage: "plus")
                             .font(.subheadline.weight(.bold))
@@ -84,26 +89,32 @@ struct LedgerHome: View {
                     .buttonStyle(.borderedProminent)
                     .buttonBorderShape(.capsule)
 
-                    ScreenshotButton(fact: .expense, date: date)
+                    LedgerScreenshotButton(date: date)
                 }
 
                 OverviewDrawerView(
                     date: date,
                     snapshot: model.ledger,
-                    onEditEntry: { entry in
+                    onEditEntry: { entry, expectedVersion in
                         model.ledgerEditor = LedgerEntryRoute(
                             entry: entry,
+                            expectedVersion: expectedVersion,
                             defaultAccountId: entry.accountId,
                             defaultDate: Day.date(entry.businessDate) ?? date
                         )
                     },
                     onAddEntry: {
-                        model.ledgerEditor = LedgerEntryRoute(entry: nil, defaultAccountId: nil, defaultDate: date)
+                        model.ledgerEditor = LedgerEntryRoute(
+                            entry: nil,
+                            expectedVersion: nil,
+                            defaultAccountId: nil,
+                            defaultDate: date
+                        )
                     },
                     onOpenRecurring: { showRecurring = true },
-                    onSettleDue: { due in model.settleRecurring(due) },
-                    onTogglePause: { rule in
-                        model.setRecurringPaused(!rule.paused, ruleId: rule.id, on: model.today)
+                    onSettleDue: { due, snap in model.settleRecurring(due, in: snap) },
+                    onTogglePause: { rule, snap in
+                        model.setRecurringPaused(!rule.paused, ruleId: rule.id, on: model.today, in: snap)
                     }
                 )
             }

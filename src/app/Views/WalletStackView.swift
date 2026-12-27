@@ -8,7 +8,7 @@ struct WalletStackView: View {
     @Environment(\.accessibilityReduceMotion) private var reduce
     @State private var activeAccountId: String?
     @State private var editingAccount: AccountEditRoute?
-    @State private var showFXRates = false
+    @State private var fxRoute: FXRateRoute?
     @State private var projectionDays = 30
     @State private var showArchived = false
 
@@ -31,26 +31,29 @@ struct WalletStackView: View {
         return activeAccounts.first
     }
 
-    /// Computes CNY net worth across accounts with available FX quotes; reports count of unquoted foreign accounts honestly.
-    private var netWorthSummary: (netCents: Int64?, unquotedCount: Int) {
-        guard !activeAccounts.isEmpty else { return (nil, 0) }
+    /// Overflow-safe CNY net worth computation across active accounts with available FX quotes.
+    private var netWorthSummary: (netCents: Int64?, unquotedCount: Int, overflowed: Bool) {
+        guard !activeAccounts.isEmpty else { return (nil, 0, false) }
         var total: Int64 = 0
         var missing = 0
         for acc in activeAccounts {
             let bal = balances[acc.id] ?? acc.initialCents
             if acc.currency == .CNY {
-                total += bal
+                guard let next = LedgerFormat.safeAdd(total, bal) else { return (nil, missing, true) }
+                total = next
             } else if let rate = try? LedgerEngine.quote(acc.currency, in: model.ledger) {
-                let sign: Int64 = bal < 0 ? -1 : 1
-                let absVal = bal == Int64.min ? Int64.max : abs(bal)
-                if let cny = try? LedgerEngine.convert(absVal, from: rate) {
-                    total += cny * sign
+                guard let mag = Int64(exactly: bal.magnitude),
+                      let cny = try? LedgerEngine.convert(mag, from: rate),
+                      let signed = LedgerFormat.safeSigned(cny, negative: bal < 0),
+                      let next = LedgerFormat.safeAdd(total, signed) else {
+                    return (nil, missing, true)
                 }
+                total = next
             } else {
                 missing += 1
             }
         }
-        return (total, missing)
+        return (total, missing, false)
     }
 
     private var orderedStack: [LedgerAccount] {
@@ -66,52 +69,87 @@ struct WalletStackView: View {
         }
     }
 
+    private func monthlyFlow(for acc: LedgerAccount) -> (inflow: Int64, outflow: Int64) {
+        let prefix = String(model.today.prefix(7))
+        var inflow: Int64 = 0
+        var outflow: Int64 = 0
+        for entry in frontEntries where entry.businessDate.hasPrefix(prefix) {
+            if entry.accountId == acc.id {
+                if entry.type == .income {
+                    inflow = LedgerFormat.safeAdd(inflow, entry.amountCents) ?? inflow
+                } else {
+                    outflow = LedgerFormat.safeAdd(outflow, entry.amountCents) ?? outflow
+                }
+            }
+            if entry.targetAccountId == acc.id {
+                let leg = entry.targetCents ?? entry.amountCents
+                inflow = LedgerFormat.safeAdd(inflow, leg) ?? inflow
+            }
+        }
+        return (inflow, outflow)
+    }
+
     private var projectionSteps: [BalanceStep] {
         (try? LedgerEngine.projection(model.ledger, from: model.today, days: projectionDays)) ?? []
     }
 
+    private func cycleToNextAccount() {
+        guard activeAccounts.count > 1, let front = frontAccount,
+              let idx = activeAccounts.firstIndex(where: { $0.id == front.id }) else { return }
+        let next = activeAccounts[(idx + 1) % activeAccounts.count]
+        withAnimation(reduce ? nil : .spring(duration: 0.42, bounce: 0.2)) {
+            activeAccountId = next.id
+        }
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(spacing: 22) {
-                netWorthHeader
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 20) {
+                    netWorthHeader
 
-                if activeAccounts.isEmpty {
-                    emptyWalletCard
-                } else {
-                    cardStackArea
-                    if let front = frontAccount {
-                        selectedAccountActions(front)
-                        projectionSection(front)
-                        accountLedgerSection(front)
-                    }
-                }
-
-                if !archivedAccounts.isEmpty {
-                    DisclosureGroup("已归档账户（\(archivedAccounts.count)）", isExpanded: $showArchived) {
-                        VStack(spacing: 8) {
-                            ForEach(archivedAccounts) { acc in
-                                HStack {
-                                    Text(acc.name).font(.subheadline.weight(.medium))
-                                    Spacer()
-                                    Text(LedgerFormat.money(balances[acc.id] ?? acc.initialCents, currency: acc.currency))
-                                        .font(.subheadline.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                    Button("编辑") { editingAccount = AccountEditRoute(account: acc) }
-                                        .font(.caption.weight(.semibold))
-                                }
-                                .padding(12)
-                                .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 12))
-                            }
+                    if activeAccounts.isEmpty {
+                        emptyWalletCard
+                    } else {
+                        cardStackArea(scrollProxy: proxy)
+                        if let front = frontAccount {
+                            selectedAccountPanel(front)
+                                .id("active-account-panel")
+                            projectionSection(front)
+                            accountLedgerSection(front)
                         }
-                        .padding(.top, 6)
                     }
-                    .padding(.horizontal, 4)
+
+                    if !archivedAccounts.isEmpty {
+                        DisclosureGroup("已归档账户（\(archivedAccounts.count)）", isExpanded: $showArchived) {
+                            VStack(spacing: 8) {
+                                ForEach(archivedAccounts) { acc in
+                                    let ver = model.ledger.versions[LedgerChange.account(acc).entityId]
+                                    HStack {
+                                        Text(acc.name).font(.subheadline.weight(.medium))
+                                        Spacer()
+                                        Text(LedgerFormat.money(balances[acc.id] ?? acc.initialCents, currency: acc.currency))
+                                            .font(.subheadline.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                        Button("编辑") {
+                                            editingAccount = AccountEditRoute(account: acc, expectedVersion: ver)
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                    }
+                                    .padding(12)
+                                    .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 12))
+                                }
+                            }
+                            .padding(.top, 6)
+                        }
+                        .padding(.horizontal, 4)
+                    }
                 }
+                .frame(maxWidth: 480)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
+                .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: 480)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 16)
-            .frame(maxWidth: .infinity)
         }
         .background(Desk())
         .navigationTitle("钱包")
@@ -119,13 +157,13 @@ struct WalletStackView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 HStack(spacing: 14) {
                     Button {
-                        showFXRates = true
+                        fxRoute = FXRateRoute(initialRates: model.ledger.rates, initialVersions: model.ledger.versions)
                     } label: {
                         Image(systemName: "dollarsign.circle")
                             .accessibilityLabel("多币种汇率")
                     }
                     Button {
-                        editingAccount = AccountEditRoute(account: nil)
+                        editingAccount = AccountEditRoute(account: nil, expectedVersion: nil)
                     } label: {
                         Image(systemName: "plus").accessibilityLabel("新建账户")
                     }
@@ -133,10 +171,10 @@ struct WalletStackView: View {
             }
         }
         .sheet(item: $editingAccount) { route in
-            AccountEditorSheet(existing: route.account)
+            AccountEditorSheet(route: route)
         }
-        .sheet(isPresented: $showFXRates) {
-            FXRateManagerSheet()
+        .sheet(item: $fxRoute) { route in
+            FXRateManagerSheet(route: route)
         }
     }
 
@@ -147,7 +185,7 @@ struct WalletStackView: View {
                 Text("净资产（人民币口径）")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                Text(LedgerFormat.money(summary.netCents))
+                Text(summary.overflowed ? "超出显示上限" : LedgerFormat.money(summary.netCents))
                     .font(.system(size: 34, weight: .heavy, design: .rounded))
                     .monospacedDigit()
                     .contentTransition(.numericText())
@@ -158,11 +196,17 @@ struct WalletStackView: View {
                 }
             }
             Spacer()
-            Text("\(activeAccounts.count) 张卡")
+            Button { cycleToNextAccount() } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "square.stack.3d.up")
+                    Text("\(activeAccounts.count) 张卡")
+                }
                 .font(.caption.weight(.bold))
                 .padding(.horizontal, 11)
                 .padding(.vertical, 6)
-                .lens()
+            }
+            .buttonStyle(.plain)
+            .lens()
         }
         .padding(.horizontal, 4)
     }
@@ -184,7 +228,7 @@ struct WalletStackView: View {
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.capsule)
             Button("手动新建一张卡片") {
-                editingAccount = AccountEditRoute(account: nil)
+                editingAccount = AccountEditRoute(account: nil, expectedVersion: nil)
             }
             .buttonStyle(.bordered)
             .buttonBorderShape(.capsule)
@@ -194,15 +238,16 @@ struct WalletStackView: View {
         .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 
-    private var cardStackArea: some View {
+    private func cardStackArea(scrollProxy: ScrollViewProxy) -> some View {
         let stack = orderedStack
-        let cardHeight: CGFloat = 196
+        let cardHeight: CGFloat = 200
         let stepOffset: CGFloat = 34
         let totalHeight = cardHeight + CGFloat(max(0, stack.count - 1)) * stepOffset
         return ZStack(alignment: .top) {
             ForEach(Array(stack.enumerated()), id: \.element.id) { idx, acc in
                 let isFront = idx == stack.count - 1
                 let bal = balances[acc.id] ?? acc.initialCents
+                let expectedVer = model.ledger.versions[LedgerChange.account(acc).entityId]
                 PhysicalWalletCard(
                     account: acc,
                     balanceCents: bal,
@@ -210,15 +255,22 @@ struct WalletStackView: View {
                     onPeelFilm: {
                         var updated = acc
                         updated.filmPeeled = true
-                        model.saveAccount(updated, isNew: false)
+                        return model.saveAccount(updated, replacing: expectedVer)
                     }
                 )
                 .offset(y: CGFloat(idx) * stepOffset)
-                .scaleEffect(isFront ? 1.0 : max(0.92, 1.0 - CGFloat(stack.count - 1 - idx) * 0.025))
+                .scaleEffect(isFront ? 1.0 : max(0.92, 1.0 - CGFloat(stack.count - 1 - idx) * 0.024))
                 .zIndex(Double(idx))
                 .onTapGesture {
-                    withAnimation(reduce ? nil : .spring(duration: 0.42, bounce: 0.2)) {
-                        activeAccountId = acc.id
+                    if isFront {
+                        cycleToNextAccount()
+                    } else {
+                        withAnimation(reduce ? nil : .spring(duration: 0.42, bounce: 0.2)) {
+                            activeAccountId = acc.id
+                        }
+                    }
+                    withAnimation(reduce ? nil : .easeOut(duration: 0.28)) {
+                        scrollProxy.scrollTo("active-account-panel", anchor: .center)
                     }
                 }
             }
@@ -227,28 +279,56 @@ struct WalletStackView: View {
         .sensoryFeedback(.selection, trigger: frontAccount?.id)
     }
 
-    private func selectedAccountActions(_ acc: LedgerAccount) -> some View {
-        HStack(spacing: 10) {
-            Button {
-                model.ledgerEditor = LedgerEntryRoute(entry: nil, defaultAccountId: acc.id, defaultDate: Date())
-            } label: {
-                Label("用这张记一笔", systemImage: "plus")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 44)
+    private func selectedAccountPanel(_ acc: LedgerAccount) -> some View {
+        let flow = monthlyFlow(for: acc)
+        let expectedVer = model.ledger.versions[LedgerChange.account(acc).entityId]
+        return VStack(spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("本月流入").font(.caption2).foregroundStyle(.secondary)
+                    Text(LedgerFormat.money(flow.inflow, currency: acc.currency))
+                        .font(.subheadline.weight(.bold)).monospacedDigit()
+                        .foregroundStyle(PaperPalette.sageInk)
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("本月流出").font(.caption2).foregroundStyle(.secondary)
+                    Text(LedgerFormat.money(flow.outflow, currency: acc.currency))
+                        .font(.subheadline.weight(.bold)).monospacedDigit()
+                        .foregroundStyle(PaperPalette.vermilion)
+                }
             }
-            .buttonStyle(.borderedProminent)
-            .buttonBorderShape(.capsule)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
-            Button {
-                editingAccount = AccountEditRoute(account: acc)
-            } label: {
-                Label("编辑卡片", systemImage: "slider.horizontal.3")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 16)
-                    .frame(height: 44)
+            HStack(spacing: 10) {
+                Button {
+                    model.ledgerEditor = LedgerEntryRoute(
+                        entry: nil,
+                        expectedVersion: nil,
+                        defaultAccountId: acc.id,
+                        defaultDate: Date()
+                    )
+                } label: {
+                    Label("用这张记一笔", systemImage: "plus")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+
+                Button {
+                    editingAccount = AccountEditRoute(account: acc, expectedVersion: expectedVer)
+                } label: {
+                    Label("编辑卡片", systemImage: "slider.horizontal.3")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 16)
+                        .frame(height: 44)
+                }
+                .lens()
             }
-            .lens()
         }
     }
 
@@ -277,7 +357,7 @@ struct WalletStackView: View {
     }
 
     private func accountLedgerSection(_ acc: LedgerAccount) -> some View {
-        let names = Dictionary(uniqueKeysWithValues: model.ledger.accounts.map { ($0.id, $0.name) })
+        let accountById = Dictionary(uniqueKeysWithValues: model.ledger.accounts.map { ($0.id, $0) })
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Label("\(acc.name) · 流水明细", systemImage: "list.bullet.rectangle")
@@ -296,13 +376,22 @@ struct WalletStackView: View {
                     .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 16))
             } else {
                 ForEach(frontEntries.prefix(20)) { entry in
+                    let expectedVer = model.ledger.versions[LedgerChange.entry(entry).entityId]
+                    let source = accountById[entry.accountId]
+                    let target = entry.targetAccountId.flatMap { accountById[$0] }
                     Button {
-                        model.ledgerEditor = LedgerEntryRoute(entry: entry, defaultAccountId: acc.id, defaultDate: Day.date(entry.businessDate) ?? Date())
+                        model.ledgerEditor = LedgerEntryRoute(
+                            entry: entry,
+                            expectedVersion: expectedVer,
+                            defaultAccountId: acc.id,
+                            defaultDate: Day.date(entry.businessDate) ?? Date()
+                        )
                     } label: {
                         ReceiptStubCard(
                             entry: entry,
-                            accountName: names[entry.accountId] ?? "账户",
-                            targetAccountName: entry.targetAccountId.flatMap { names[$0] }
+                            accountName: source?.name ?? "账户",
+                            targetAccountName: target?.name,
+                            targetCurrency: target?.currency
                         )
                     }
                     .buttonStyle(.plain)
@@ -312,15 +401,19 @@ struct WalletStackView: View {
     }
 }
 
+/// Physical bank/wallet card with metallic chip, auto-contrast ink, watermark, and right-middle diagonal peelable film.
 private struct PhysicalWalletCard: View {
     let account: LedgerAccount
     let balanceCents: Int64
     let isFront: Bool
-    let onPeelFilm: () -> Void
+    let onPeelFilm: () -> Bool
     @State private var peelProgress: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduce
 
     private var baseColor: Color { PaperPalette.color(hex: account.colorHex) }
+    private var lightCard: Bool { PaperPalette.isLight(hex: account.colorHex) }
+    private var primaryInk: Color { lightCard ? PaperPalette.espresso : .white }
+    private var secondaryInk: Color { lightCard ? PaperPalette.mutedInk : .white.opacity(0.76) }
     private var preset: BrandPreset? { BrandCatalog.find(key: account.iconKey) }
 
     var body: some View {
@@ -328,14 +421,26 @@ private struct PhysicalWalletCard: View {
         ZStack(alignment: .topLeading) {
             RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .fill(LinearGradient(
-                    colors: [baseColor, baseColor.opacity(0.78), Color.black.opacity(0.68)],
+                    colors: lightCard
+                        ? [baseColor, Color(red: 0.96, green: 0.94, blue: 0.91), baseColor.opacity(0.9)]
+                        : [baseColor, baseColor.opacity(0.84), Color.black.opacity(0.7)],
                     startPoint: .topLeading, endPoint: .bottomTrailing
                 ))
+                .overlay(alignment: .bottomTrailing) {
+                    if let preset {
+                        Text(preset.monogram)
+                            .font(.system(size: 108, weight: .black, design: .rounded))
+                            .foregroundStyle(primaryInk.opacity(0.06))
+                            .offset(x: 10, y: 22)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .stroke(.white.opacity(0.28), lineWidth: 1)
+                        .stroke(lightCard ? Color.black.opacity(0.1) : .white.opacity(0.28), lineWidth: 1)
                 )
-                .shadow(color: .black.opacity(isFront ? 0.24 : 0.14), radius: isFront ? 16 : 8, y: isFront ? 10 : 4)
+                .shadow(color: .black.opacity(isFront ? 0.22 : 0.12), radius: isFront ? 16 : 8, y: isFront ? 10 : 4)
 
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 12) {
@@ -346,18 +451,18 @@ private struct PhysicalWalletCard: View {
                                 .scaledToFill()
                                 .frame(width: 40, height: 40)
                                 .clipShape(Circle())
-                                .overlay(Circle().stroke(.white.opacity(0.6), lineWidth: 1.5))
+                                .overlay(Circle().stroke(primaryInk.opacity(0.5), lineWidth: 1.5))
                         } else {
                             Circle()
-                                .fill(.white.opacity(0.2))
+                                .fill(primaryInk.opacity(0.15))
                                 .frame(width: 40, height: 40)
                             if let preset {
                                 Text(preset.monogram)
                                     .font(.system(size: 17, weight: .bold, design: .rounded))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(primaryInk)
                             } else {
                                 Image(systemName: "creditcard.fill")
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(primaryInk)
                             }
                         }
                     }
@@ -365,109 +470,190 @@ private struct PhysicalWalletCard: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(account.name)
                             .font(.headline.weight(.bold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(primaryInk)
                         Text("\(LedgerFormat.accountKindLabel(account.kind)) · \(account.currency.rawValue)")
                             .font(.caption)
-                            .foregroundStyle(.white.opacity(0.78))
+                            .foregroundStyle(secondaryInk)
                     }
                     Spacer()
-                    if account.kind == .credit {
-                        Text("信用")
-                            .font(.caption2.weight(.bold))
-                            .padding(.horizontal, 8).padding(.vertical, 3)
-                            .background(.white.opacity(0.18), in: Capsule())
-                            .foregroundStyle(.white)
-                    }
+
+                    // Subtle metallic chip accent
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(LinearGradient(
+                            colors: [Color(red: 0.90, green: 0.80, blue: 0.56).opacity(0.8), Color(red: 0.72, green: 0.60, blue: 0.38).opacity(0.6)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        ))
+                        .frame(width: 28, height: 20)
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(primaryInk.opacity(0.2), lineWidth: 0.7))
                 }
 
                 Spacer()
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("实时余额")
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.72))
-                    Text(LedgerFormat.money(balanceCents, currency: account.currency))
-                        .font(.system(size: 32, weight: .heavy, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.55)
-                        .contentTransition(.numericText())
+                HStack(alignment: .bottom) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("实时余额")
+                            .font(.caption2)
+                            .foregroundStyle(secondaryInk)
+                        Text(LedgerFormat.money(balanceCents, currency: account.currency))
+                            .font(.system(size: 32, weight: .heavy, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(primaryInk)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.55)
+                            .contentTransition(.numericText())
+                    }
+                    Spacer()
+                    if account.kind == .credit {
+                        Text("信用账户")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(primaryInk.opacity(0.14), in: Capsule())
+                            .foregroundStyle(primaryInk)
+                    }
                 }
             }
             .padding(20)
 
-            // Peelable diagonal protective film overlay for new cards
             if !account.filmPeeled {
-                peelableFilmOverlay
+                rightMiddlePeelableFilm
             }
         }
-        .frame(height: 196)
+        .frame(height: 200)
     }
 
-    private var peelableFilmOverlay: some View {
-        ZStack(alignment: .topTrailing) {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [.white.opacity(0.26), .white.opacity(0.06), .white.opacity(0.2)],
+    private var rightMiddlePeelableFilm: some View {
+        let progress = peelProgress
+        return GeometryReader { geo in
+            ZStack(alignment: .trailing) {
+                // Card-tinted translucent film clipped progressively along a diagonal peel plane from right-middle
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .fill(LinearGradient(
+                        colors: [baseColor.opacity(0.22), .white.opacity(0.24), baseColor.opacity(0.18)],
                         startPoint: .topLeading, endPoint: .bottomTrailing
+                    ))
+                    .overlay(
+                        DiagonalFilmSheen()
+                            .fill(.white.opacity(0.24))
+                            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                     )
-                )
-                .overlay(
-                    DiagonalFilmSheen()
-                        .fill(.white.opacity(0.16))
-                        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                )
-                .opacity(max(0, 1.0 - peelProgress))
+                    .mask(
+                        DiagonalPeelMask(progress: progress)
+                    )
+                    .opacity(max(0, 1.0 - progress * 0.85))
+                    .allowsHitTesting(false)
 
-            if isFront {
-                Button {
-                    withAnimation(reduce ? nil : .spring(duration: 0.45, bounce: 0.15)) {
-                        peelProgress = 1.0
-                    }
-                    onPeelFilm()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "hand.draw")
-                        Text("撕开保护膜")
-                    }
-                    .font(.caption2.weight(.bold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .foregroundStyle(.white)
+                // Curled reflective flap edge along the live peel crease
+                if progress > 0.02 && progress < 0.98 {
+                    DiagonalPeelCrease(progress: progress)
+                        .fill(LinearGradient(
+                            colors: [.white.opacity(0.62), .white.opacity(0.18)],
+                            startPoint: .leading, endPoint: .trailing
+                        ))
+                        .shadow(color: .black.opacity(0.22), radius: 5, x: -3, y: 2)
+                        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .allowsHitTesting(false)
                 }
-                .padding(14)
-                .gesture(
-                    DragGesture(minimumDistance: 12)
-                        .onChanged { value in
-                            let dist = hypot(value.translation.width, value.translation.height)
-                            peelProgress = min(1.0, dist / 120.0)
-                        }
-                        .onEnded { value in
-                            let dist = hypot(value.translation.width, value.translation.height)
-                            if dist > 48 {
-                                withAnimation(reduce ? nil : .spring(duration: 0.35)) { peelProgress = 1.0 }
-                                onPeelFilm()
-                            } else {
-                                withAnimation(reduce ? nil : .snappy) { peelProgress = 0 }
+
+                // Interactive right-middle peel pull-tab
+                if isFront {
+                    Button {
+                        if onPeelFilm() {
+                            withAnimation(reduce ? nil : .spring(duration: 0.45, bounce: 0.14)) {
+                                peelProgress = 1.0
                             }
+                        } else {
+                            withAnimation(reduce ? nil : .snappy) { peelProgress = 0 }
                         }
-                )
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left.2")
+                                .font(.caption2.bold())
+                            Text("斜撕膜")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(.white.opacity(0.55), lineWidth: 1))
+                        .foregroundStyle(primaryInk)
+                    }
+                    .padding(.trailing, 12 + progress * geo.size.width * 0.45)
+                    .gesture(
+                        DragGesture(minimumDistance: 8)
+                            .onChanged { value in
+                                let pull = max(0, -value.translation.width * 0.85 + abs(value.translation.height) * 0.3)
+                                peelProgress = min(1.0, pull / max(110, geo.size.width * 0.55))
+                            }
+                            .onEnded { value in
+                                let pull = max(0, -value.translation.width * 0.85 + abs(value.translation.height) * 0.3)
+                                if pull > geo.size.width * 0.24 {
+                                    if onPeelFilm() {
+                                        withAnimation(reduce ? nil : .spring(duration: 0.38, bounce: 0.12)) {
+                                            peelProgress = 1.0
+                                        }
+                                    } else {
+                                        withAnimation(reduce ? nil : .snappy) { peelProgress = 0 }
+                                    }
+                                } else {
+                                    withAnimation(reduce ? nil : .snappy) { peelProgress = 0 }
+                                }
+                            }
+                    )
+                }
             }
         }
         .sensoryFeedback(.impact(weight: .medium), trigger: account.filmPeeled)
     }
 }
 
+private struct DiagonalPeelMask: Shape {
+    var progress: CGFloat
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let cutTop = rect.width * (1.0 - progress * 1.15)
+        let cutBottom = rect.width * (1.18 - progress * 1.35)
+        var p = Path()
+        p.move(to: .zero)
+        p.addLine(to: CGPoint(x: max(0, cutTop), y: 0))
+        p.addLine(to: CGPoint(x: max(0, cutBottom), y: rect.height))
+        p.addLine(to: CGPoint(x: 0, y: rect.height))
+        p.closeSubpath()
+        return p
+    }
+}
+
+private struct DiagonalPeelCrease: Shape {
+    var progress: CGFloat
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let cutTop = rect.width * (1.0 - progress * 1.15)
+        let cutBottom = rect.width * (1.18 - progress * 1.35)
+        let flapW = min(34, 14 + progress * 24)
+        var p = Path()
+        p.move(to: CGPoint(x: cutTop, y: 0))
+        p.addLine(to: CGPoint(x: cutTop - flapW, y: 0))
+        p.addLine(to: CGPoint(x: cutBottom - flapW * 1.1, y: rect.height))
+        p.addLine(to: CGPoint(x: cutBottom, y: rect.height))
+        p.closeSubpath()
+        return p
+    }
+}
+
 private struct DiagonalFilmSheen: Shape {
     func path(in rect: CGRect) -> Path {
         var p = Path()
-        p.move(to: CGPoint(x: rect.width * 0.22, y: 0))
-        p.addLine(to: CGPoint(x: rect.width * 0.48, y: 0))
+        p.move(to: CGPoint(x: rect.width * 0.24, y: 0))
+        p.addLine(to: CGPoint(x: rect.width * 0.46, y: 0))
         p.addLine(to: CGPoint(x: rect.width * 0.16, y: rect.height))
-        p.addLine(to: CGPoint(x: -rect.width * 0.08, y: rect.height))
+        p.addLine(to: CGPoint(x: -rect.width * 0.06, y: rect.height))
         p.closeSubpath()
         return p
     }
@@ -476,10 +662,11 @@ private struct DiagonalFilmSheen: Shape {
 struct AccountEditRoute: Identifiable {
     let id = UUID()
     let account: LedgerAccount?
+    let expectedVersion: String?
 }
 
 struct AccountEditorSheet: View {
-    let existing: LedgerAccount?
+    let route: AccountEditRoute
     @EnvironmentObject private var model: LifeModel
     @Environment(\.dismiss) private var dismiss
 
@@ -495,18 +682,13 @@ struct AccountEditorSheet: View {
     @State private var photoItem: PhotosPickerItem?
     @State private var errorMessage: String?
 
-    init(existing: LedgerAccount?) {
-        self.existing = existing
+    init(route: AccountEditRoute) {
+        self.route = route
+        let existing = route.account
         _name = State(initialValue: existing?.name ?? "")
         _kind = State(initialValue: existing?.kind ?? .ewallet)
         _currency = State(initialValue: existing?.currency ?? .CNY)
-        if let cents = existing?.initialCents {
-            let neg = cents < 0 ? "-" : ""
-            let mag = abs(cents)
-            _initialText = State(initialValue: "\(neg)\(mag / 100).\(String(format: "%02lld", mag % 100))")
-        } else {
-            _initialText = State(initialValue: "0.00")
-        }
+        _initialText = State(initialValue: existing.map { LedgerFormat.plainDecimal($0.initialCents) } ?? "0.00")
         _iconKey = State(initialValue: existing?.iconKey ?? "wechat")
         _colorHex = State(initialValue: existing?.colorHex ?? "#2B7A4B")
         _customPhotoPath = State(initialValue: existing?.customPhotoPath)
@@ -523,6 +705,7 @@ struct AccountEditorSheet: View {
             errorMessage = "初始余额格式无效（支持负数，如信用卡欠款 -500.00）"
             return
         }
+        let existing = route.account
         let account = LedgerAccount(
             id: existing?.id ?? "acc-\(UUID().uuidString.lowercased())",
             name: cleanName,
@@ -536,16 +719,20 @@ struct AccountEditorSheet: View {
             archived: archived,
             sortOrder: existing?.sortOrder ?? model.ledger.accounts.count
         )
-        model.saveAccount(account, isNew: existing == nil)
-        dismiss()
+        if model.saveAccount(account, replacing: route.expectedVersion) {
+            dismiss()
+        } else {
+            errorMessage = model.notice ?? "保存失败，请重试"
+        }
     }
 
     var body: some View {
+        let existing = route.account
         let currentPhoto = customPhotoPath
         NavigationStack {
             Form {
                 Section("搜索银行 / 钱包预设") {
-                    TextField("搜招商、微信、支付宝、工行…", text: $bankQuery)
+                    TextField("搜招商、微信、支付宝、工行、白卡…", text: $bankQuery)
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(BrandCatalog.searchBanks(bankQuery)) { preset in
@@ -560,7 +747,7 @@ struct AccountEditorSheet: View {
                                             .font(.caption.bold())
                                             .frame(width: 22, height: 22)
                                             .background(PaperPalette.color(hex: preset.colorHex), in: Circle())
-                                            .foregroundStyle(.white)
+                                            .foregroundStyle(PaperPalette.isLight(hex: preset.colorHex) ? PaperPalette.espresso : .white)
                                         Text(preset.name).font(.caption.weight(.medium))
                                     }
                                     .padding(.horizontal, 10).padding(.vertical, 6)
@@ -603,8 +790,9 @@ struct AccountEditorSheet: View {
                                     Circle()
                                         .fill(PaperPalette.color(hex: hex))
                                         .frame(width: 30, height: 30)
+                                        .overlay(Circle().stroke(.black.opacity(0.12), lineWidth: 1))
                                         .overlay(
-                                            Circle().stroke(.white, lineWidth: colorHex == hex ? 3 : 0)
+                                            Circle().stroke(PaperPalette.vermilion, lineWidth: colorHex == hex ? 2.5 : 0)
                                         )
                                 }
                                 .buttonStyle(.plain)
@@ -656,8 +844,15 @@ struct AccountEditorSheet: View {
     }
 }
 
-/// Manages local FX quotes (micros to CNY) for all 9 non-CNY supported currencies.
+struct FXRateRoute: Identifiable {
+    let id = UUID()
+    let initialRates: [FXRate]
+    let initialVersions: [String: String]
+}
+
+/// Manages local FX quotes (micros to CNY) for all 9 non-CNY currencies with open-time optimistic lock versions.
 struct FXRateManagerSheet: View {
+    let route: FXRateRoute
     @EnvironmentObject private var model: LifeModel
     @Environment(\.dismiss) private var dismiss
     @State private var inputs: [CurrencyCode: String] = [:]
@@ -668,14 +863,6 @@ struct FXRateManagerSheet: View {
         .USD: 7_200_000, .JPY: 47_000, .HKD: 920_000, .EUR: 7_600_000,
         .GBP: 9_100_000, .TWD: 220_000, .CAD: 5_100_000, .KRW: 5_000, .MYR: 1_600_000
     ]
-
-    private func formatMicros(_ micros: Int64) -> String {
-        let whole = micros / 1_000_000
-        let frac = micros % 1_000_000
-        return "\(whole).\(String(format: "%06lld", frac))"
-            .replacingOccurrences(of: #"0+$"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"\.$"#, with: ".0", options: .regularExpression)
-    }
 
     private func parseMicros(_ raw: String) -> Int64? {
         let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -691,7 +878,7 @@ struct FXRateManagerSheet: View {
 
     private func saveAll() {
         let now = SyncDateCodec.nowUTCISO8601()
-        var pending: [FXRate] = []
+        var pending: [(FXRate, String?)] = []
         for code in Self.foreignCodes {
             let text = (inputs[code] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
@@ -699,19 +886,24 @@ struct FXRateManagerSheet: View {
                 errorMessage = "\(code.rawValue) 汇率格式无效（需为大于 0 的数字，最多 6 位小数）"
                 return
             }
-            let existing = model.ledger.rates.first { $0.currency == code }
+            let existing = route.initialRates.first { $0.currency == code }
             if existing?.rateToCnyMicros != micros {
-                pending.append(FXRate(currency: code, rateToCnyMicros: micros, updatedAt: now, source: "manual"))
+                let fx = FXRate(currency: code, rateToCnyMicros: micros, updatedAt: now, source: "manual")
+                let expectedVer = route.initialVersions[LedgerChange.rate(fx).entityId]
+                pending.append((fx, expectedVer))
             }
         }
-        model.saveFXRates(pending)
-        dismiss()
+        if model.saveFXRates(pending) {
+            dismiss()
+        } else {
+            errorMessage = model.notice ?? "汇率保存失败，请重试"
+        }
     }
 
     private func fillReferenceDefaults() {
         for code in Self.foreignCodes {
             if let ref = Self.referenceMicros[code] {
-                inputs[code] = formatMicros(ref)
+                inputs[code] = LedgerFormat.formatMicros(ref)
             }
         }
     }
@@ -722,7 +914,7 @@ struct FXRateManagerSheet: View {
                 Section {
                     Button("一键填入参考汇率（保存后生效）") { fillReferenceDefaults() }
                 } footer: {
-                    Text("汇率定义为「1 单位外币 = 多少人民币」，历史已入账票根会锁定记账当时汇率快照。")
+                    Text("汇率定义为「1 单位外币 = 多少人民币」。历史已入账票根已锁定记账当时汇率快照，改今天汇率不会篡改旧账。")
                 }
 
                 Section("外币对人民币汇率（1 外币 = ? CNY）") {
@@ -753,8 +945,8 @@ struct FXRateManagerSheet: View {
                 ToolbarItem(placement: .confirmationAction) { Button("保存") { saveAll() } }
             }
             .onAppear {
-                for rate in model.ledger.rates where rate.currency != .CNY {
-                    inputs[rate.currency] = formatMicros(rate.rateToCnyMicros)
+                for rate in route.initialRates where rate.currency != .CNY {
+                    inputs[rate.currency] = LedgerFormat.formatMicros(rate.rateToCnyMicros)
                 }
             }
         }

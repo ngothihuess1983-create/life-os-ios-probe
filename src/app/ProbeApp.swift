@@ -95,52 +95,56 @@ final class LifeModel: ObservableObject {
         }
     }
 
-    func apply(_ action: () throws -> Void) {
-        do { try action(); reload(sync: true) }
-        catch { notice = error.localizedDescription; reload() }
+    @discardableResult
+    func apply(_ action: () throws -> Void) -> Bool {
+        do {
+            try action()
+            reload(sync: true)
+            return true
+        } catch {
+            notice = error.localizedDescription
+            reload()
+            return false
+        }
     }
 
-    func saveAccount(_ account: LedgerAccount, isNew: Bool) {
-        let change = LedgerChange.account(account)
-        let version = isNew ? nil : ledger.versions[change.entityId]
-        apply { _ = try db.save(change, replacing: version) }
+    @discardableResult
+    func saveAccount(_ account: LedgerAccount, replacing version: String?) -> Bool {
+        apply { _ = try db.save(.account(account), replacing: version) }
     }
 
-    func saveLedgerEntry(_ entry: LedgerEntry, isNew: Bool) {
-        let change = LedgerChange.entry(entry)
-        let version = isNew ? nil : ledger.versions[change.entityId]
-        apply { _ = try db.save(change, replacing: version) }
+    @discardableResult
+    func saveLedgerEntry(_ entry: LedgerEntry, replacing version: String?) -> Bool {
+        apply { _ = try db.save(.entry(entry), replacing: version) }
     }
 
-    func voidLedgerEntry(_ id: String) {
-        let snap = ledger
-        apply { _ = try db.voidEntry(id, in: snap) }
+    @discardableResult
+    func voidLedgerEntry(_ entry: LedgerEntry, replacing version: String?) -> Bool {
+        var voided = entry
+        voided.voided = true
+        return apply { _ = try db.save(.entry(voided), replacing: version) }
     }
 
-    func saveRecurringRule(_ rule: RecurringRule, isNew: Bool) {
-        let change = LedgerChange.recurring(rule)
-        let version = isNew ? nil : ledger.versions[change.entityId]
-        apply { _ = try db.save(change, replacing: version) }
+    @discardableResult
+    func saveRecurringRule(_ rule: RecurringRule, replacing version: String?) -> Bool {
+        apply { _ = try db.save(.recurring(rule), replacing: version) }
     }
 
-    func saveFXRates(_ rates: [FXRate]) {
-        guard !rates.isEmpty else { return }
-        let versions = ledger.versions
-        apply {
-            for rate in rates {
-                let change = LedgerChange.rate(rate)
-                _ = try db.save(change, replacing: versions[change.entityId])
+    @discardableResult
+    func saveFXRates(_ items: [(FXRate, String?)]) -> Bool {
+        guard !items.isEmpty else { return true }
+        return apply {
+            for (rate, version) in items {
+                _ = try db.save(.rate(rate), replacing: version)
             }
         }
     }
 
-    func setRecurringPaused(_ paused: Bool, ruleId: String, on day: String) {
-        let snap = ledger
-        apply { _ = try db.setPaused(paused, ruleId: ruleId, on: day, in: snap) }
+    func setRecurringPaused(_ paused: Bool, ruleId: String, on day: String, in snapshot: LedgerSnapshot) {
+        apply { _ = try db.setPaused(paused, ruleId: ruleId, on: day, in: snapshot) }
     }
 
-    func settleRecurring(_ due: LedgerDue) {
-        let snap = ledger
+    func settleRecurring(_ due: LedgerDue, in snapshot: LedgerSnapshot) {
         apply {
             let rule = due.rule
             let draft = LedgerEntry(
@@ -160,7 +164,7 @@ final class LifeModel: ObservableObject {
                 source: "recurring",
                 voided: false
             )
-            let priced = try LedgerEngine.priced(draft, in: snap)
+            let priced = try LedgerEngine.priced(draft, in: snapshot)
             _ = try db.save(.entry(priced), replacing: nil)
         }
     }

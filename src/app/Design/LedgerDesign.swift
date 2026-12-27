@@ -21,17 +21,47 @@ enum PaperPalette {
         scheme == .dark ? Color(red: 0.118, green: 0.112, blue: 0.106) : Color(red: 0.973, green: 0.953, blue: 0.929)
     }
 
-    static func color(hex: String) -> Color {
+    static func keypadSurface(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0.175, green: 0.165, blue: 0.155) : Color(red: 0.996, green: 0.986, blue: 0.973)
+    }
+
+    static func rgb(hex: String) -> (Double, Double, Double) {
         let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-        guard cleaned.count == 6, let value = UInt64(cleaned, radix: 16) else { return espresso }
-        let r = Double((value >> 16) & 0xFF) / 255.0
-        let g = Double((value >> 8) & 0xFF) / 255.0
-        let b = Double(value & 0xFF) / 255.0
+        guard cleaned.count == 6, let value = UInt64(cleaned, radix: 16) else { return (0.149, 0.125, 0.114) }
+        return (
+            Double((value >> 16) & 0xFF) / 255.0,
+            Double((value >> 8) & 0xFF) / 255.0,
+            Double(value & 0xFF) / 255.0
+        )
+    }
+
+    static func color(hex: String) -> Color {
+        let (r, g, b) = rgb(hex: hex)
         return Color(red: r, green: g, blue: b)
+    }
+
+    /// Relative luminance check so pale/white wallet cards automatically use crisp dark ink.
+    static func isLight(hex: String) -> Bool {
+        let (r, g, b) = rgb(hex: hex)
+        return (0.299 * r + 0.587 * g + 0.114 * b) > 0.68
     }
 }
 
 enum LedgerFormat {
+    static let maxSafeInt: Int64 = 9_007_199_254_740_991
+
+    static func safeAdd(_ a: Int64, _ b: Int64) -> Int64? {
+        let (sum, overflow) = a.addingReportingOverflow(b)
+        return overflow ? nil : sum
+    }
+
+    static func safeSigned(_ magnitude: Int64, negative: Bool) -> Int64? {
+        guard magnitude >= 0 else { return nil }
+        if !negative { return magnitude }
+        let (neg, overflow) = Int64(0).subtractingReportingOverflow(magnitude)
+        return overflow ? nil : neg
+    }
+
     static func symbol(_ code: CurrencyCode) -> String {
         switch code {
         case .CNY: "¥"
@@ -62,11 +92,11 @@ enum LedgerFormat {
         }
     }
 
-    /// Exact integer-cent formatting with grouping commas; avoids binary floating-point rounding drift.
+    /// Exact integer-cent formatting with grouping commas; never traps on Int64.min and never uses floats.
     static func money(_ cents: Int64?, currency: CurrencyCode = .CNY, signed: Bool = false) -> String {
         guard let cents else { return "—" }
         let neg = cents < 0
-        let mag: UInt64 = cents == Int64.min ? UInt64(Int64.max) + 1 : UInt64(abs(cents))
+        let mag: UInt64 = cents.magnitude
         let whole = mag / 100
         let frac = mag % 100
         let grouped = groupDigits(whole)
@@ -81,6 +111,13 @@ enum LedgerFormat {
         return "\(prefix)\(symbol(currency))\(grouped).\(String(format: "%02llu", frac))"
     }
 
+    /// Plain decimal representation (e.g. "-500.00") safe for all Int64 values including Int64.min.
+    static func plainDecimal(_ cents: Int64) -> String {
+        let neg = cents < 0 ? "-" : ""
+        let mag = cents.magnitude
+        return "\(neg)\(mag / 100).\(String(format: "%02llu", mag % 100))"
+    }
+
     private static func groupDigits(_ value: UInt64) -> String {
         let raw = String(value)
         guard raw.count > 3 else { return raw }
@@ -93,7 +130,7 @@ enum LedgerFormat {
         return out
     }
 
-    /// Parses up to 2 decimal places into exact positive minor units (cents).
+    /// Parses up to 2 decimal places into exact minor units (cents), bounded by JS sync-v1 safe int limit.
     static func parseCents(_ raw: String, allowNegative: Bool = false) -> Int64? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: ",", with: "")
@@ -119,8 +156,45 @@ enum LedgerFormat {
         let (scaled, overflow1) = whole.multipliedReportingOverflow(by: 100)
         guard !overflow1 else { return nil }
         let (total, overflow2) = scaled.addingReportingOverflow(frac)
-        guard !overflow2 else { return nil }
+        guard !overflow2, total <= maxSafeInt else { return nil }
         return negative ? -total : total
+    }
+
+    /// Evaluates simple exact-cent +/- expressions (e.g. "18.5+6-2.25") without floating-point drift.
+    static func evaluateCentsExpression(_ raw: String) -> Int64? {
+        let clean = raw.replacingOccurrences(of: " ", with: "")
+        guard let lastChar = clean.last, lastChar != "+", lastChar != "-" else { return nil }
+        var acc: Int64 = 0
+        var sign: Int64 = 1
+        var token = ""
+        let chars = Array(clean)
+        for (idx, ch) in chars.enumerated() {
+            if (ch == "+" || ch == "-") && idx > 0 {
+                if token.isEmpty { return nil }
+                guard let part = parseCents(token), let signed = safeSigned(part, negative: sign < 0),
+                      let next = safeAdd(acc, signed) else { return nil }
+                acc = next
+                token = ""
+                sign = ch == "-" ? -1 : 1
+            } else {
+                token.append(ch)
+            }
+        }
+        if !token.isEmpty {
+            guard let part = parseCents(token), let signed = safeSigned(part, negative: sign < 0),
+                  let next = safeAdd(acc, signed) else { return nil }
+            acc = next
+        }
+        guard acc > 0, acc <= maxSafeInt else { return nil }
+        return acc
+    }
+
+    static func formatMicros(_ micros: Int64) -> String {
+        let whole = micros / 1_000_000
+        let frac = micros % 1_000_000
+        return "\(whole).\(String(format: "%06lld", frac))"
+            .replacingOccurrences(of: #"0+$"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\.$"#, with: ".0", options: .regularExpression)
     }
 
     static func accountKindLabel(_ kind: AccountKind) -> String {
@@ -160,6 +234,15 @@ enum LedgerFormat {
         String(Day.key(date).prefix(7))
     }
 
+    static func monthEndKey(for date: Date) -> String {
+        let cal = Day.calendar()
+        guard let interval = cal.dateInterval(of: .month, for: date),
+              let last = cal.date(byAdding: .day, value: -1, to: interval.end) else {
+            return Day.key(date)
+        }
+        return Day.key(last)
+    }
+
     static func shortDateLabel(_ key: String) -> String {
         let parts = key.split(separator: "-")
         guard parts.count == 3 else { return key }
@@ -182,6 +265,7 @@ enum BrandCatalog {
     static let bankPresets: [BrandPreset] = [
         BrandPreset(key: "wechat", name: "微信钱包", monogram: "微", symbol: "message.fill", colorHex: "#2B7A4B", defaultKind: .ewallet, keywords: ["微信", "零钱", "wechat", "wx"]),
         BrandPreset(key: "alipay", name: "支付宝", monogram: "支", symbol: "qrcode", colorHex: "#1E66C8", defaultKind: .ewallet, keywords: ["支付宝", "花呗", "余额宝", "alipay", "zfb"]),
+        BrandPreset(key: "qq", name: "QQ 钱包", monogram: "Q", symbol: "bubble.left.fill", colorHex: "#2682C7", defaultKind: .ewallet, keywords: ["qq", "企鹅"]),
         BrandPreset(key: "cmb", name: "招商银行", monogram: "招", symbol: "creditcard.fill", colorHex: "#B5382A", defaultKind: .debit, keywords: ["招行", "招商", "cmb"]),
         BrandPreset(key: "icbc", name: "工商银行", monogram: "工", symbol: "building.columns.fill", colorHex: "#A62828", defaultKind: .debit, keywords: ["工行", "工商", "icbc"]),
         BrandPreset(key: "ccb", name: "建设银行", monogram: "建", symbol: "building.columns.fill", colorHex: "#1F4B8E", defaultKind: .debit, keywords: ["建行", "建设", "ccb"]),
@@ -195,6 +279,7 @@ enum BrandCatalog {
         BrandPreset(key: "psbc", name: "邮储银行", monogram: "邮", symbol: "envelope.fill", colorHex: "#2A6A46", defaultKind: .debit, keywords: ["邮政", "邮储", "psbc"]),
         BrandPreset(key: "applepay", name: "Apple Pay", monogram: "A", symbol: "apple.logo", colorHex: "#2A2623", defaultKind: .credit, keywords: ["apple", "钱包", "交通卡"]),
         BrandPreset(key: "cash", name: "现金钱包", monogram: "现", symbol: "banknote.fill", colorHex: "#7A5B3E", defaultKind: .cash, keywords: ["现金", "零花", "cash"]),
+        BrandPreset(key: "white", name: "白卡账户", monogram: "白", symbol: "creditcard", colorHex: "#EAE4DC", defaultKind: .debit, keywords: ["白卡", "极简", "white"]),
         BrandPreset(key: "invest", name: "证券账户", monogram: "投", symbol: "chart.line.uptrend.xyaxis", colorHex: "#4B4453", defaultKind: .investment, keywords: ["证券", "基金", "股票", "理财", "invest"])
     ]
 
@@ -204,6 +289,7 @@ enum BrandCatalog {
         BrandPreset(key: "starbucks", name: "星巴克", monogram: "星", symbol: "cup.and.saucer.fill", colorHex: "#1E5B3E", defaultKind: .ewallet, keywords: ["星巴克", "starbucks"]),
         BrandPreset(key: "meituan", name: "美团", monogram: "美", symbol: "bag.fill", colorHex: "#C78D1A", defaultKind: .ewallet, keywords: ["美团", "外卖", "meituan"]),
         BrandPreset(key: "eleme", name: "饿了么", monogram: "饿", symbol: "takeoutbag.and.cup.and.straw.fill", colorHex: "#1F74C9", defaultKind: .ewallet, keywords: ["饿了么", "淘宝闪购", "eleme"]),
+        BrandPreset(key: "jddelivery", name: "京东外卖", monogram: "京", symbol: "bicycle", colorHex: "#C1272D", defaultKind: .ewallet, keywords: ["京东外卖", "秒送", "达达"]),
         BrandPreset(key: "jd", name: "京东", monogram: "京", symbol: "shippingbox.fill", colorHex: "#B82925", defaultKind: .ewallet, keywords: ["京东", "jd"]),
         BrandPreset(key: "taobao", name: "淘宝", monogram: "淘", symbol: "cart.fill", colorHex: "#D45724", defaultKind: .ewallet, keywords: ["淘宝", "天猫", "taobao"]),
         BrandPreset(key: "lawson", name: "罗森", monogram: "罗", symbol: "storefront.fill", colorHex: "#2464A6", defaultKind: .ewallet, keywords: ["罗森", "lawson"]),
@@ -214,12 +300,22 @@ enum BrandCatalog {
         BrandPreset(key: "apple", name: "Apple", monogram: "A", symbol: "apple.logo", colorHex: "#363330", defaultKind: .ewallet, keywords: ["apple", "icloud", "app store"])
     ]
 
-    static let expenseCategories: [String] = ["餐饮", "外卖", "饮品", "日用", "交通", "娱乐", "房租水电", "数码", "烟酒", "人情", "其他"]
-    static let incomeCategories: [String] = ["工资", "提成", "副业", "报销", "理财", "红包", "其他"]
+    static let expenseCategories: [(name: String, icon: String)] = [
+        ("餐饮", "fork.knife"), ("外卖", "takeoutbag.and.cup.and.straw"), ("饮品", "cup.and.saucer"),
+        ("日用", "basket"), ("交通", "tram.fill"), ("娱乐", "gamecontroller"),
+        ("房租水电", "house"), ("数码", "laptopcomputer"), ("烟酒", "flame"),
+        ("人情", "gift"), ("其他", "ellipsis.circle")
+    ]
+
+    static let incomeCategories: [(name: String, icon: String)] = [
+        ("工资", "briefcase"), ("提成", "sparkles"), ("副业", "hammer"),
+        ("报销", "doc.text"), ("理财", "chart.line.uptrend.xyaxis"), ("红包", "envelope"),
+        ("其他", "ellipsis.circle")
+    ]
 
     static let cardSwatches: [String] = [
         "#2B7A4B", "#1E66C8", "#B5382A", "#383532", "#7A5B3E",
-        "#4A5D7A", "#6B4E71", "#2A6A46", "#C95528", "#223D73"
+        "#4A5D7A", "#6B4E71", "#2A6A46", "#C95528", "#EAE4DC"
     ]
 
     static func searchBanks(_ query: String) -> [BrandPreset] {
@@ -291,7 +387,7 @@ struct StubCardShape: Shape {
     func path(in rect: CGRect) -> Path {
         let w = rect.width, h = rect.height
         let r = min(cornerRadius, min(w, h) * 0.25)
-        let midY = h * 0.56
+        let midY = h * 0.60
         let nr = min(notchRadius, h * 0.14)
         var p = Path()
         p.move(to: CGPoint(x: r, y: 0))
@@ -314,11 +410,12 @@ struct StubCardShape: Shape {
     }
 }
 
-/// Tactile notched receipt stub for a single `LedgerEntry`.
+/// Tactile notched receipt stub for a single `LedgerEntry`, including cross-currency target display.
 struct ReceiptStubCard: View {
     let entry: LedgerEntry
     let accountName: String
     let targetAccountName: String?
+    var targetCurrency: CurrencyCode? = nil
     @Environment(\.colorScheme) private var scheme
 
     private var brand: BrandPreset? {
@@ -344,18 +441,18 @@ struct ReceiptStubCard: View {
         case .transfer, .repayment:
             return "\(accountName) → \(targetAccountName ?? "目标账户")"
         case .expense, .income:
-            let parts = [entry.category.isEmpty ? nil : entry.category, accountName, LedgerFormat.shortDateLabel(entry.businessDate)]
+            let parts = [entry.category.isEmpty ? nil : entry.category, accountName]
                 .compactMap { $0 }
             return parts.joined(separator: " · ")
         }
     }
 
     private var signedAmount: String {
-        let sign: Int64 = entry.type == .income ? 1 : -1
         if entry.type == .transfer || entry.type == .repayment {
             return LedgerFormat.money(entry.amountCents, currency: entry.currency, signed: false)
         }
-        return LedgerFormat.money(entry.amountCents * sign, currency: entry.currency, signed: true)
+        let val = entry.type == .income ? entry.amountCents : (LedgerFormat.safeSigned(entry.amountCents, negative: true) ?? -entry.amountCents)
+        return LedgerFormat.money(val, currency: entry.currency, signed: true)
     }
 
     var body: some View {
@@ -383,7 +480,7 @@ struct ReceiptStubCard: View {
                     }
 
                     VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             Text(headline)
                                 .font(.subheadline.weight(.semibold))
                                 .lineLimit(1)
@@ -391,6 +488,13 @@ struct ReceiptStubCard: View {
                                 Image(systemName: "repeat")
                                     .font(.caption2.weight(.bold))
                                     .foregroundStyle(.secondary)
+                            }
+                            if entry.source == "vision" {
+                                Text("OCR")
+                                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                                    .padding(.horizontal, 4).padding(.vertical, 1)
+                                    .background(PaperPalette.blueInk.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(PaperPalette.blueInk)
                             }
                         }
                         Text(subtitle)
@@ -406,7 +510,11 @@ struct ReceiptStubCard: View {
                             .font(.system(size: 18, weight: .bold, design: .rounded))
                             .monospacedDigit()
                             .foregroundStyle(entry.type == .income ? PaperPalette.sageInk : (entry.type == .expense ? Color.primary : PaperPalette.blueInk))
-                        if entry.currency != .CNY {
+                        if let targetCents = entry.targetCents, let tCur = targetCurrency, tCur != entry.currency {
+                            Text("→ \(LedgerFormat.money(targetCents, currency: tCur))")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(PaperPalette.blueInk)
+                        } else if entry.currency != .CNY {
                             Text("≈ \(LedgerFormat.money(entry.baseCents, currency: .CNY))")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
@@ -491,7 +599,6 @@ struct BalanceProjectionChart: View {
                     return CGPoint(x: CGFloat(idx) * stepX, y: size.height - padY - yNorm * usableH)
                 }
 
-                // Zero baseline if balance crosses 0.
                 if lo < 0 && hi > 0 {
                     let zeroY = size.height - padY - CGFloat((0 - lo) / span) * usableH
                     var zeroLine = Path()
@@ -510,7 +617,6 @@ struct BalanceProjectionChart: View {
                 for idx in 1..<series.count {
                     let prev = pt(idx - 1)
                     let cur = pt(idx)
-                    // Step curve: balance holds horizontally until due date drops/rises.
                     let corner = CGPoint(x: cur.x, y: prev.y)
                     strokePath.addLine(to: corner)
                     strokePath.addLine(to: cur)
