@@ -7,7 +7,7 @@ workflows:
       xcode: latest
       vars:
         MARKETING_VERSION: "0.2.0"
-        BUILD_NUMBER: "10"
+        BUILD_NUMBER: "11"
     cache:
       cache_paths:
         - $CM_BUILD_DIR/.spm
@@ -22,7 +22,11 @@ workflows:
         script: |
           set -euo pipefail
           if ! xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
-            xcodebuild -downloadComponent MetalToolchain
+            for attempt in 1 2 3; do
+              xcodebuild -downloadComponent MetalToolchain && break
+              echo "MetalToolchain download attempt $attempt failed, retrying..." >&2
+              sleep 3
+            done
           fi
           xcrun --sdk iphoneos metal --version
       - name: Check Swift targets, Metal and journal behavior
