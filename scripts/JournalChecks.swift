@@ -6,6 +6,21 @@ import Synchronization
 @main
 enum JournalChecks {
     static func main() throws {
+        // Let the SQLite fixture exercise the same selection policy without linking the app database.
+        if CommandLine.arguments.contains("--resolution-heads") {
+            let data = FileHandle.standardInput.readDataToEndOfFile()
+            let heads = try JSONDecoder().decode([SyncEvent].self, from: data)
+            var allowed: [String] = []
+            for head in heads {
+                try head.validateWire()
+                do {
+                    try head.validateResolution(among: heads)
+                    allowed.append(head.eventId)
+                } catch JournalError.invalid { continue }
+            }
+            print(String(decoding: try JSONEncoder().encode(allowed), as: UTF8.self))
+            return
+        }
         try ledger()
         try hardening()
         if CommandLine.arguments.contains("--ledger-events") { return }
@@ -31,12 +46,48 @@ enum JournalChecks {
         let same = event("d", "record.void", [:], entity: "c", parents: ["x"])
         let conflict = Journal(heads: [manual, same])
         precondition(conflict.conflicts.count == 1 && conflict.records.isEmpty)
+        try same.validateResolution(among: [manual, same])
+        mustFail { try manual.validateResolution(among: [manual, same]) }
         let resolved = event("e", "resolve", [
-            "business_date": .string(key), "resolved_kind": .string("smoke"), "count": .int(2)
+            "business_date": .string(key), "resolved_kind": .string("record.void")
         ], entity: "c", parents: ["c", "d"])
         try resolved.validateWire()
-        precondition(Journal(heads: [resolved]).value(.smoke, day: key) == 2)
+        precondition(Journal(heads: [resolved]).value(.smoke, day: key) == nil)
         precondition(Journal(heads: [same]).records.isEmpty)
+        let accepted = event("accepted", "resolve", [
+            "business_date": .string(key), "resolved_kind": .string("smoke"), "count": .int(2)
+        ], entity: "c", parents: ["c", "alternate"])
+        try accepted.validateWire()
+        precondition(Journal(heads: [accepted]).value(.smoke, day: key) == 2)
+
+        let edit = event("edit", "ledger.entry", ["voided": .bool(false)], entity: "entry:tea", parents: ["base"])
+        let other = event("other", "ledger.entry", [:], entity: edit.entityId, parents: ["base"])
+        try edit.validateResolution(among: [other, edit])
+        for tombstone in [
+            event("void", "record.void", [:], entity: edit.entityId, parents: ["base"]),
+            event("merged", "resolve", ["resolved_kind": .string("record.void")],
+                  entity: edit.entityId, parents: ["left", "right"]),
+            event("flag", "ledger.entry", ["voided": .bool(true)], entity: edit.entityId, parents: ["base"])
+        ] {
+            let fork = [other, tombstone, edit]
+            try tombstone.validateResolution(among: fork)
+            do {
+                try edit.validateResolution(among: fork)
+                preconditionFailure("An edit revived a void branch")
+            } catch JournalError.invalid {}
+        }
+        precondition(JSONValue.string("true").boolValue == nil && JSONValue.int(1).boolValue == nil)
+        do {
+            try edit.validateResolution(among: [other, same])
+            preconditionFailure("Accepted a non-head")
+        } catch JournalError.stale {}
+
+        let initial = event("m1", "mood", ["score": .int(2), "business_date": .string(key)])
+        let updated = event("m2", "mood", ["score": .int(5), "business_date": .string(key)],
+                            entity: initial.entityId, parents: [initial.eventId])
+        let before = Journal(heads: [initial]), after = Journal(heads: [updated])
+        precondition(before.records.count == after.records.count && before.value(.mood, day: key) == 2)
+        precondition(after.value(.mood, day: key) == 5 && after.conflicts.isEmpty)
         let invalid = [
             event("f", "resolve", [:], parents: ["a"]),
             event("g", "expense", [:], parents: ["a", "b"]),
@@ -81,6 +132,17 @@ extension JournalChecks {
         precondition(LedgerEngine.spending(book.entries).map(\.id) == ["tea"])
         let missing = try LedgerEngine.totals(Array(book.entries.suffix(2)))
         precondition(missing == nil)
+        var large = book.entries[0]
+        large.baseCents = 9_007_199_254_740_991
+        large.amountCents = large.baseCents
+        var busyDay = Array(repeating: large, count: 1024)
+        let safe = try LedgerEngine.totals(busyDay)
+        precondition(safe?.expenseCents == Int64.max - 1023)
+        busyDay.append(large)
+        do {
+            _ = try LedgerEngine.totals(busyDay)
+            preconditionFailure("Daily amount wrapped")
+        } catch LedgerError.overflow {}
         var broken = book.entries[2]
         broken.targetAccountId = broken.accountId
         reject { try LedgerChange.entry(broken).validate(in: book) }
@@ -417,6 +479,22 @@ extension JournalChecks {
         let meal = receipt(["美团外卖", "划线价", "¥36.80", "优惠 ¥5.00", "实付款", "31.80", "微信支付"])
         precondition(meal.amountCents == 3180 && meal.brandKey == "meituan" && meal.category == "外卖")
         precondition(!meal.needsReview && meal.businessDate == date)
+        let digest = SHA256.hash(data: Data("receipt-fixture".utf8)).map { String(format: "%02x", $0) }.joined()
+        let draft = CaptureDraft(id: "expense-" + digest, kind: Fact.expense.rawValue, value: 3180,
+                                 time: Date(timeIntervalSince1970: 0), day: date, needsReview: true)
+        let repo = CheckLedger()
+        var reviewed = LedgerFixtures.sample.entries[0]
+        reviewed.id = "ocr-" + String(draft.id.dropFirst("expense-".count).prefix(24))
+        reviewed.amountCents = Int64(draft.value!)
+        reviewed.source = "vision_review"
+        let priced = try LedgerEngine.priced(reviewed, in: repo.ledgerSnapshot())
+        let change = LedgerChange.entry(priced)
+        _ = try repo.save(change, replacing: nil)
+        precondition(change.kind == "ledger.entry" && change.entityId == "entry:ocr-" + String(digest.prefix(24)))
+        var duplicate = priced
+        duplicate.source = "vision"
+        mustFail { try repo.save(.entry(duplicate), replacing: nil) }
+        precondition(repo.ledgerSnapshot().entries.filter { $0.id == priced.id } == [priced])
         for (merchant, key) in [("饿了么","eleme"), ("京东","jd"), ("霸王茶姬","chagee"),
                                 ("罗森","lawson"), ("Apple Store","apple"), ("Steam","steam")] {
             precondition(receipt([merchant, "实付 9.90"]).brandKey == key)
@@ -468,11 +546,20 @@ extension JournalChecks {
         precondition(LedgerText.parseCents("1,234.5") == 123450)
         precondition(LedgerText.parseCents("90071992547409.91") == 9_007_199_254_740_991)
         precondition(LedgerText.money(Int64.min) == "-¥92,233,720,368,547,758.08")
-        for text in ["90071992547409.92", "-1", "0", "1.005", "1,23.4", "1.", "1e2", "1 2"] {
+        for text in ["90071992547409.92", "-1", "0", "1.005", "1,23.4", "12,34", "1.", "1e2", "1 2"] {
             precondition(LedgerText.parseCents(text) == nil)
         }
         let repo = CheckLedger()
         let header = "交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注"
+        let fallback = header + "\n2026-12-28,消费,店,/,支出,12.34,/,支付成功,F1,/,/"
+            + "\n2026-12-28,消费,店,/,支出,\"12,34\",/,支付成功,F2,/,/"
+        let initial = try BillCSVImporter.preview(text: fallback, snapshot: repo.ledgerSnapshot(), defaultAccountId: "wx")
+        let changed = try BillCSVImporter.preview(text: fallback, snapshot: repo.ledgerSnapshot(), defaultAccountId: "bank")
+        precondition(initial.readyRows.map(\.accountId) == ["wx"] && changed.readyRows.map(\.accountId) == ["bank"])
+        precondition(initial.readyRows[0].id == changed.readyRows[0].id && changed.totalExpenseCents == 1234)
+        precondition(changed.skippedRows.map(\.rowNumber) == [3])
+        let imported = try BillCSVImporter.commit(changed, into: repo, defaultAccountId: "bank")
+        precondition(imported.importedCount == 1 && repo.ledgerSnapshot().entries.last?.accountId == "bank")
         let row = "2026-12-28 08:00:00,商户消费,美团,\"午餐,套餐\",支出,￥28.50,零钱,支付成功,TEST001\t,/,/"
         let wx = "\u{FEFF}微信支付账单明细\r\n" + String(repeating: "说明\r\n", count: 15)
             + [header, row, row,
@@ -556,7 +643,9 @@ extension JournalChecks {
 
 extension JournalChecks {
     static func checkAssistant() throws {
-        let repo = CheckLedger()
+        var book = LedgerFixtures.sample
+        book.entries[0].note = "private-marker"
+        let repo = CheckLedger(book)
         let today = "2026-12-28"
         func call(_ name: String, _ args: String = "{}") throws -> [String: JSONValue] {
             let reply = AILedgerEngine.executeToolLocally(name: name, argumentsJSON: args,
@@ -570,6 +659,28 @@ extension JournalChecks {
         precondition(unknown["total_expense_cents"] == .null && unknown["has_records"] == .bool(false))
         let search = try call("search_entries", #"{"keyword":"瑞幸","type":"expense","limit":1}"#)
         precondition(search["returned"] == .int(1) && search["total_matched"] == .int(1))
+        guard case .array(let hits)? = search["entries"], case .object(let first)? = hits.first else {
+            preconditionFailure("Missing search results")
+        }
+        precondition(first["note"] == nil)
+        for provider in AIProviderPreset.allCases {
+            func result(_ name: String, _ args: String) throws -> [String: JSONValue] {
+                let response = AILedgerEngine.executeToolLocally(name: name, argumentsJSON: args,
+                    todayKey: today, repository: repo, preset: provider)
+                if provider != .localHub { precondition(!response.resultJSON.contains("private-marker")) }
+                return try JSONDecoder().decode([String: JSONValue].self, from: Data(response.resultJSON.utf8))
+            }
+            let visible = try result("search_entries", #"{"keyword":"瑞幸"}"#)
+            guard case .array(let rows)? = visible["entries"], case .object(let row)? = rows.first else {
+                preconditionFailure("Missing merchant result")
+            }
+            let local = provider == .localHub
+            precondition(row["note"] == (local ? JSONValue.string("private-marker") : nil))
+            let byNote = try result("search_entries", #"{"keyword":"private-marker"}"#)
+            let spending = try result("query_spending", #"{"merchant":"private-marker"}"#)
+            precondition(byNote["total_matched"] == .int(local ? 1 : 0))
+            precondition(spending["expense_count"] == .int(local ? 1 : 0))
+        }
         let upcoming = try call("inspect_upcoming_recurring", #"{"days":30}"#)
         precondition(upcoming["remaining_this_month_count"] == .int(1))
         precondition(upcoming["upcoming_in_horizon_count"] == .int(2))
@@ -604,10 +715,14 @@ extension JournalChecks {
             let unchanged = try AILedgerEngine.resolveCompletionsURL(from: endpoint.absoluteString)
             precondition(endpoint == unchanged && endpoint.absoluteString == root + "/chat/completions")
         }
+        precondition(AIProviderPreset.localHub.defaultBaseURL == "http://192.168.1.100:8787/v1")
         for bad in ["http://example.invalid","http://10.evil.invalid","http://192.168.1.1.example.invalid",
                     "http://172.32.0.1", "http://172.16.0.999", "http://192.168.0.1@evil.invalid",
                     "ftp://localhost", "https://name@example.invalid", "https://example.invalid?x=1"] {
             mustFail { try AILedgerEngine.resolveCompletionsURL(from: bad) }
+            var invalid = AIConfiguration.default(for: .custom)
+            invalid.baseURL = bad
+            precondition(!AIConfigurationStore.save(invalid))
         }
     }
 }

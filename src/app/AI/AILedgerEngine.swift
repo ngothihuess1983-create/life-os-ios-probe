@@ -40,7 +40,7 @@ enum AIProviderPreset: String, CaseIterable, Codable, Identifiable, Sendable {
         case .doubao: return "https://ark.cn-beijing.volces.com/api/v3"
         case .openai: return "https://api.openai.com/v1"
         case .openrouter: return "https://openrouter.ai/api/v1"
-        case .localHub: return "http://192.168.31.86:8787/v1"
+        case .localHub: return "http://192.168.1.100:8787/v1"
         case .custom: return ""
         }
     }
@@ -140,13 +140,15 @@ enum AIConfigurationStore {
         )
     }
 
-    static func save(_ config: AIConfiguration) {
+    @discardableResult
+    static func save(_ config: AIConfiguration) -> Bool {
         // A URL with embedded user info or query parameters must never enter preferences.
-        guard (try? AILedgerEngine.resolveCompletionsURL(from: config.baseURL)) != nil else { return }
+        guard (try? AILedgerEngine.resolveCompletionsURL(from: config.baseURL)) != nil else { return false }
         UserDefaults.standard.set(config.preset.rawValue, forKey: presetKey)
         UserDefaults.standard.set(config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines), forKey: baseURLPrefix + config.preset.rawValue)
         UserDefaults.standard.set(config.modelName.trimmingCharacters(in: .whitespacesAndNewlines), forKey: modelNamePrefix + config.preset.rawValue)
         UserDefaults.standard.set(min(1.0, max(0.0, config.temperature)), forKey: temperatureKey)
+        return true
     }
 }
 
@@ -483,7 +485,7 @@ enum AILedgerEngine {
                         "properties": .object([
                             "keyword": .object([
                                 "type": .string("string"),
-                                "description": .string("匹配商户、分类、备注的关键词")
+                                "description": .string("匹配商户、分类或品牌的关键词，本地 Hub 还可匹配备注")
                             ]),
                             "account": .object([
                                 "type": .string("string"),
@@ -664,8 +666,11 @@ enum AILedgerEngine {
         argumentsJSON: String,
         todayKey: String,
         repository: LedgerRepository,
-        autoCommitConfirmed: Bool = false
+        autoCommitConfirmed: Bool = false,
+        preset: AIProviderPreset? = nil
     ) -> (resultJSON: String, summary: AIToolExecutionSummary, pendingAction: PendingAIAction?) {
+        // An unspecified caller gets the public view, including for keyword matching.
+        let includeNotes = preset == .localHub
         func failure(_ message: String) -> (String, AIToolExecutionSummary, PendingAIAction?) {
             (encodeToolJSON(.object(["error": .string(message)])),
              AIToolExecutionSummary(id: UUID().uuidString, toolName: name, title: "工具执行失败", detail: message), nil)
@@ -720,7 +725,7 @@ enum AILedgerEngine {
             if let merch = merchantArg, !merch.isEmpty {
                 let lower = merch.lowercased()
                 expenses = expenses.filter {
-                    $0.merchant.lowercased().contains(lower) || $0.note.lowercased().contains(lower)
+                    $0.merchant.lowercased().contains(lower) || (includeNotes && $0.note.lowercased().contains(lower))
                 }
             }
 
@@ -816,7 +821,7 @@ enum AILedgerEngine {
                 filtered = filtered.filter { entry in
                     entry.merchant.lowercased().contains(lower)
                         || entry.category.lowercased().contains(lower)
-                        || entry.note.lowercased().contains(lower)
+                        || (includeNotes && entry.note.lowercased().contains(lower))
                         || (entry.brandKey?.lowercased().contains(lower) ?? false)
                 }
             }
@@ -824,7 +829,7 @@ enum AILedgerEngine {
             let items = filtered.prefix(limit).map { entry -> JSONValue in
                 let accName = accountsById[entry.accountId]?.name ?? entry.accountId
                 let targetName = entry.targetAccountId.flatMap { accountsById[$0]?.name }
-                return .object([
+                var item: [String: JSONValue] = [
                     "id": .string(entry.id),
                     "business_date": .string(entry.businessDate),
                     "type": .string(entry.type.rawValue),
@@ -835,9 +840,10 @@ enum AILedgerEngine {
                     "target_account_name": targetName.map { .string($0) } ?? .null,
                     "category": .string(entry.category),
                     "merchant": .string(entry.merchant),
-                    "note": .string(entry.note),
                     "source": .string(entry.source)
-                ])
+                ]
+                if includeNotes { item["note"] = .string(entry.note) }
+                return .object(item)
             }
             let resultObj: JSONValue = .object([
                 "total_matched": .int(Int64(filtered.count)),
@@ -1276,7 +1282,8 @@ enum AILedgerEngine {
                     argumentsJSON: call.function.arguments,
                     todayKey: todayKey,
                     repository: repository,
-                    autoCommitConfirmed: false
+                    autoCommitConfirmed: false,
+                    preset: config.preset
                 )
                 collectedSummaries.append(outcome.summary)
                 if let pending = outcome.pendingAction {

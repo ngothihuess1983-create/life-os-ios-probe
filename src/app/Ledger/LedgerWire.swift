@@ -1,5 +1,25 @@
 import Foundation
 
+extension JSONValue {
+    var boolValue: Bool? {
+        if case .bool(let value) = self { return value }
+        return nil
+    }
+}
+
+extension SyncEvent {
+    var isVoidBranch: Bool {
+        fact == .void || effectiveKind == "record.void" || payload["voided"]?.boolValue == true
+    }
+
+    func validateResolution(among heads: [SyncEvent]) throws {
+        guard heads.count > 1, heads.contains(self) else { throw JournalError.stale }
+        if !isVoidBranch && heads.contains(where: { $0.isVoidBranch }) {
+            throw JournalError.invalid
+        }
+    }
+}
+
 extension LedgerChange {
     var kind: String {
         switch self {

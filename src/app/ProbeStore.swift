@@ -253,6 +253,7 @@ public final class ProbeStore: @unchecked Sendable {
     private func insertLocalEvent(
         _ db: Database,
         restoringHistory: Bool = false,
+        resolutionHeads: [SyncEvent]? = nil,
         kind: String,
         entityId: String,
         parents: [String] = [],
@@ -282,6 +283,10 @@ public final class ProbeStore: @unchecked Sendable {
 
         let heads = try Self.heads(db, entity: entityId)
         guard heads.map(\.eventId).sorted() == parents.sorted() else { throw JournalError.stale }
+        if kind == "resolve" {
+            // Bind the validated branches to the rows in this transaction, including their payloads.
+            guard let resolutionHeads, Set(resolutionHeads) == Set(heads) else { throw JournalError.invalid }
+        }
         if let ledgerChange {
             try ledgerChange.validate(in: Self.snapshot(db), restoringHistory: restoringHistory)
             if case .account(let a) = ledgerChange {
@@ -647,12 +652,14 @@ public final class ProbeStore: @unchecked Sendable {
     }
 
     func resolve(_ selection: SyncEvent, among heads: [SyncEvent]) throws {
-        guard heads.contains(selection), heads.count > 1 else { throw JournalError.stale }
+        try selection.validateResolution(among: heads)
         var payload = selection.payload
         payload["resolved_kind"] = .string(selection.effectiveKind)
         payload["business_date"] = .string(selection.businessDate)
-        try appendLocalEvent(kind: "resolve", entityId: selection.entityId,
-                             parents: heads.map(\.eventId).sorted(), payload: payload)
+        try dbPool.write { db in
+            _ = try insertLocalEvent(db, resolutionHeads: heads, kind: "resolve", entityId: selection.entityId,
+                                     parents: heads.map(\.eventId).sorted(), payload: payload)
+        }
     }
 
     public func integrityCheck() throws -> String {

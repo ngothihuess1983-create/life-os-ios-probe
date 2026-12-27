@@ -1,5 +1,7 @@
 /** Offline structural checks. Needs Node 24 and yaml 2. No Apple SDK type checking here. */
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
@@ -413,6 +415,16 @@ test('persisted three-day pause/resume and 30/90 closing balances against SQLite
     db.close();
 });
 
+let appleChecksBuilt = false;
+function appleChecks(mode, input) {
+    const root = fileURLToPath(new URL('../', import.meta.url));
+    if (!appleChecksBuilt) {
+        execFileSync('bash', ['scripts/apple-check.sh'], {cwd: root});
+        appleChecksBuilt = true;
+    }
+    return JSON.parse(execFileSync('build/preflight/journal-checks', [mode], {cwd: root, input, encoding:'utf8'}));
+}
+
 test('frozen sync-v1 ledger replay, exact nine fields, edits, void, invalid parent and unsafe amount', async t => {
     const hubURL = new URL('../../hub/src/',import.meta.url);
     if (!existsSync(new URL('sync.mjs',hubURL))) return t.skip('sibling Hub unavailable');
@@ -420,11 +432,7 @@ test('frozen sync-v1 ledger replay, exact nine fields, edits, void, invalid pare
     const {Store} = await import(new URL('store.mjs',hubURL));
     const streams = [ledgerExamples()];
     if (process.platform === 'darwin') {
-        const {execFileSync} = await import('node:child_process');
-        const {fileURLToPath} = await import('node:url');
-        const executable = fileURLToPath(new URL('../build/preflight/journal-checks',import.meta.url));
-        execFileSync('bash',['scripts/apple-check.sh'],{cwd:fileURLToPath(new URL('../',import.meta.url))});
-        streams.push(JSON.parse(execFileSync(executable,['--ledger-events'],{encoding:'utf8'})));
+        streams.push(appleChecks('--ledger-events'));
     }
     for (const events of streams) {
         const db = new Store(':memory:');
@@ -728,4 +736,221 @@ test('M3 all four AI tools match local handlers and block unsafe endpoints and s
         'delegate: AINoRedirect()', 'octets.count == 4','(16...31).contains(octets[1])','parsed.user == nil',
         'scheme == "http" && !isPrivateLANHost(host)','autoCommitConfirmed: false',
         'guard !action.dismissed','priced == action.entry']);
+});
+
+// Mutate only in memory. A missing mutation site or an unrelated runtime error must fail the test.
+function checkMutations(source, verify, changes) {
+    verify(source);
+    for (const [from, to] of changes) {
+        const broken = source.replace(from, to);
+        assert.notEqual(broken, source, 'missing mutation site: ' + from);
+        assert.throws(() => verify(broken), {code: 'ERR_ASSERTION'}, 'survived: ' + from);
+    }
+}
+
+test('B1 conflict resolution keeps void heads visible and rejects resurrection', t => {
+    const wire = read('src/app/Ledger/LedgerWire.swift');
+    checkMutations(wire, code => {
+        assert.match(code, /fact == \.void \|\| effectiveKind == "record\.void" \|\| payload\["voided"\]\?\.boolValue == true/);
+        assert.match(code, /if !isVoidBranch && heads\.contains\(where: \{ \$0\.isVoidBranch \}\) \{\s*throw JournalError\.invalid/);
+    }, [['|| payload["voided"]', '&& payload["voided"]'], ['!isVoidBranch &&', 'isVoidBranch &&'],
+        ['heads.contains(where:', 'heads.allSatisfy(']]);
+    checkMutations(store, code => {
+        assert.match(code, /func resolve\([^{]+\{\s*try selection\.validateResolution\(among: heads\)[^}]*try dbPool\.write[^}]*insertLocalEvent\(db, resolutionHeads: heads, kind: "resolve"/);
+        assert.match(code, /if kind == "resolve" \{[^}]*guard let resolutionHeads, Set\(resolutionHeads\) == Set\(heads\) else \{ throw JournalError\.invalid/);
+    }, [['try selection.validateResolution(among: heads)', ''], ['Set(resolutionHeads)', 'Set(heads)']]);
+    requireWithMutations(journalChecks, ['try head.validateResolution(among: heads)',
+        'try edit.validateResolution(among: fork)', 'try tombstone.validateResolution(among: fork)',
+        'An edit revived a void branch', 'JSONValue.int(1).boolValue == nil']);
+
+    const db = migrated();
+    t.after(() => db.close());
+    const {add, events} = stream();
+    add('ledger_entries', entry('tea','expense',100));
+    add('ledger_entries', entry('tea','expense',200));
+    for (const e of events) projectEvent(db, e);
+    const tombstone = {...events[0], event_id:'void', origin_id:'hub', parents:['m1'], kind:'record.void',
+        payload:{...events[0].payload, voided:true, voided_kind:'ledger.entry'}};
+    const select = query => db.prepare(query).all({'?1':'entry:tea'});
+    const heads = sql('WITH visible');
+    projectEvent(db, tombstone);
+    db.exec("DELETE FROM ledger_entries WHERE id='tea'"); // no projection while conflicted
+    checkMutations(heads, query => {
+        const rows = select(query);
+        assert.deepEqual(rows.map(r => r.event_id).sort(), ['m2','void']);
+        assert.equal(JSON.parse(rows.find(r => r.event_id === 'void').payload).voided, true);
+    }, [['WHERE event_id NOT IN', "WHERE kind <> 'record.void' AND event_id NOT IN"]]);
+    if (process.platform === 'darwin') {
+        const candidates = select(heads).map(row => ({...row, parents:JSON.parse(row.parents), payload:JSON.parse(row.payload)}));
+        const allowed = rows => appleChecks('--resolution-heads', JSON.stringify(rows)).sort();
+        assert.deepEqual(allowed(candidates), ['void']);
+        const edits = candidates.map(e => ({...e, kind:'ledger.entry', payload:events[1].payload}));
+        assert.deepEqual(allowed(edits), ['m2','void']);
+        const flagged = edits.map(e => e.event_id === 'void' ? {...e, payload:tombstone.payload} : e);
+        assert.deepEqual(allowed(flagged), ['void']);
+    }
+    const merge = {...events[1], event_id:'merged', origin_seq:3, parents:['m2','void'], kind:'resolve',
+        payload:{...tombstone.payload, resolved_kind:'record.void'}};
+    function checkProjection(event) {
+        db.exec('SAVEPOINT merge');
+        try {
+            projectEvent(db, event);
+            assert.deepEqual(select(heads).map(r => r.event_id), ['merged']);
+            assert.equal(db.prepare('SELECT voided FROM ledger_entries WHERE id=?').get('tea').voided, 1);
+        } finally { db.exec('ROLLBACK TO merge; RELEASE merge'); }
+    }
+    checkProjection(merge);
+    assert.throws(() => checkProjection({...merge, payload:{...events[1].payload, resolved_kind:'ledger.entry'}}),
+        {code:'ERR_ASSERTION'});
+    assert.equal(select(heads).length, 2);
+});
+
+test('B1 same-image shortcut, picker and reviewed expense share one atomic v3 claim', t => {
+    const capture = read('src/app/Capture.swift');
+    const scanner = read('src/app/Views/LedgerOCRScanner.swift');
+    for (const [source, fact] of [[capture, 'fact'], [scanner, 'Fact.expense']]) {
+        requireWithMutations(source, ['SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()',
+            'let captureId = ' + fact + '.rawValue + "-" + digest', 'isCaptured(captureId)',
+            'let entryId = "ocr-" + String(digest.prefix(24))']);
+    }
+    requireWithMutations(scanner, ['prefillCaptureDraft: claim','prefillEntryId: entryId','restrictToCNY: true']);
+    requireWithMutations(read('src/app/Details.swift'), ['if draft.fact == .expense {', 'model.ledgerEditor = LedgerEntryRoute(',
+        'draft.id.dropFirst("expense-".count)', 'prefillCaptureDraft: draft', 'prefillEntryId: "ocr-" + String(digestHex.prefix(24))']);
+    requireWithMutations(read('src/app/Views/LedgerEntryEditor.swift'), ['route.entry?.id ?? route.prefillEntryId',
+        'if let draft = route.prefillCaptureDraft, route.entry == nil', 'model.saveCapturedLedgerEntry(entry, draft: draft)']);
+    requireWithMutations(read('src/app/ProbeApp.swift'), ['try db.saveCapture(entry, draft: draft)']);
+    requireWithMutations(store, ['fields["fingerprint"] = .string(draft.id)', 'guard db.changesCount == 1 else { throw JournalError.duplicate }']);
+    requireWithMutations(journalChecks, ['try repo.save(.entry(duplicate), replacing: nil)', 'change.kind == "ledger.entry"']);
+
+    const db = migrated();
+    t.after(() => db.close());
+    const digest = 'ab'.repeat(32);
+    const key = {'?1':'expense-' + digest};
+    const {add, events} = stream();
+    add('ledger_entries', entry('ocr-' + digest.slice(0,24), 'expense', 3180, null,
+        {source:'vision_review', fingerprint:key['?1']}));
+    db.prepare("INSERT INTO captures VALUES(?, X'01')").run(key['?1']);
+    db.exec('BEGIN');
+    const claim = sql('UPDATE captures SET');
+    assert.equal(db.prepare(claim).run(key).changes, 1);
+    projectEvent(db, events[0]);
+    db.exec('COMMIT');
+    assert.equal(db.prepare('SELECT amount_cents FROM ledger_entries').get().amount_cents, 3180);
+    assert.equal(db.prepare('SELECT draft FROM captures').get().draft, null);
+    db.exec('DELETE FROM captures'); // replay on a device that only received the event
+    checkMutations(sql('SELECT 1 FROM captures'), query => {
+        assert.ok(db.prepare(query).get(key));
+    }, [['$.fingerprint', '$.missing']]);
+    db.prepare("INSERT INTO captures VALUES(?, X'01')").run(key['?1']);
+    checkMutations(claim, query => assert.equal(db.prepare(query).run(key).changes, 0),
+        [['$.fingerprint', '$.missing']]);
+});
+
+test('B1 CSV account changes invalidate old previews and comma decimals never inflate', () => {
+    const view = read('src/app/Views/ImportBackupView.swift');
+    checkMutations(view, code => {
+        assert.match(code, /\.onChange\(of: selectedAccountId\)[^\n]*\s*guard oldValue != newValue else \{ return \}\s*if let cachedData = lastCSVData \{\s*recomputeCSVPreview\(data: cachedData\)\s*\} else \{\s*csvPreview = nil/);
+        const compute = code.slice(code.indexOf('func recomputeCSVPreview'), code.indexOf('func handleCSVFile'));
+        assert.match(compute, /csvRequestGen &\+= 1[\s\S]*csvPreview = nil[\s\S]*defaultAccountId: preferredAccount[\s\S]*guard csvRequestGen == gen else \{ return \}\s*csvPreview = preview/);
+    }, [['recomputeCSVPreview(data: cachedData)', 'loadBackups()'], ['csvRequestGen &+= 1', 'csvRequestGen &+= 0'],
+        ['guard csvRequestGen == gen', 'guard true'], ['csvPreview = nil', 'csvError = nil']]);
+    for (const path of ['Ledger/LedgerText.swift','Design/LedgerDesign.swift']) {
+        const parser = read('src/app/' + path).split('static func parseCents(')[1].split('\n    }')[0];
+        checkMutations(parser, code => {
+            const pattern = code.match(/range\(of: #"(.*?)"#/)[1];
+            assert(code.indexOf('range(of:') < code.indexOf('replacingOccurrences(of: ","'));
+            const valid = new RegExp(pattern.replace('\\z', '$'));
+            assert(valid.test('1,234.56') && valid.test('12.34'));
+            assert(!valid.test('12,34') && !valid.test('12,34.00'));
+        }, [[',[0-9]{3}', ',[0-9]{2,3}']]);
+    }
+    requireWithMutations(csv, ['return LedgerText.parseCents(value)', 'let resolvedAccountId = row.accountId']);
+    requireWithMutations(journalChecks, ['changed.readyRows.map(\\.accountId) == ["bank"]', 'changed.skippedRows.map(\\.rowNumber) == [3]']);
+});
+
+test('B1 AI validates before saving, clears old host keys and sessions, limits notes to local Hub', () => {
+    const view = read('src/app/Views/AIAssistantView.swift');
+    checkMutations(view, code => {
+        assert.match(code, /try AILedgerEngine\.resolveCompletionsURL\(from: trimmedURL\)/);
+        assert.match(code, /try validatedDraft\(\)\s*AIConfigurationStore\.save\(updated\)[^}]*AIKeychainStore\.clearKey/);
+        assert.match(code, /\.onChange\(of: baseURL\)[^}]*newHost != oldHost, !apiKey\.isEmpty \{\s*apiKey = ""/);
+        assert.match(code, /var endpointSessionKey: String \{[^}]*config\.preset\.rawValue[^}]*config\.baseURL/);
+        assert.match(code, /\.onChange\(of: endpointSessionKey\)[\s\S]*?sendGen &\+= 1\s*sending = false\s*if !messages\.isEmpty \{\s*messages\.removeAll\(\)/);
+        assert.match(code, /guard sendGen == gen else \{ return \}\s*messages\.append\(reply\.assistantMessage\)/);
+    }, [['try AILedgerEngine.resolveCompletionsURL(from: trimmedURL)', 'trimmedURL'],
+        ['newHost != oldHost', 'newHost == oldHost'], ['apiKey = ""\n', 'apiKey = "old"\n'],
+        ['config.preset.rawValue','config.modelName'], ['.onChange(of: endpointSessionKey)', '.onChange(of: sending)'],
+        ['guard sendGen == gen', 'guard true']]);
+    checkMutations(ai, code => {
+        const save = code.slice(code.indexOf('@discardableResult\n    static func save('), code.indexOf('enum AIKeychainStore'));
+        assert.match(save, /static func save\(_ config: AIConfiguration\) -> Bool/);
+        assert.match(save, /resolveCompletionsURL\(from: config.baseURL\)\) != nil else \{ return false \}\s*UserDefaults\.standard\.set/);
+        assert.match(save, /forKey: temperatureKey\)\s*return true/);
+        assert.match(code, /let outcome = executeToolLocally\([^)]*preset: config\.preset/);
+        const search = code.slice(code.indexOf('case "search_entries":'), code.indexOf('case "inspect_upcoming_recurring":'));
+        assert.match(search, /if includeNotes \{ item\["note"\] = \.string\(entry.note\) \}/);
+        assert.doesNotMatch(search, /"note"\s*:/);
+    }, [['return false }\n        UserDefaults.standard.set', 'return true }\n        UserDefaults.standard.set'],
+        ['preset: config.preset', 'preset: .localHub'], ['if includeNotes {', 'if true {'],
+        ['"source": .string(entry.source)', '"note": .string(entry.note)']]);
+    requireWithMutations(ai, ['case .localHub: return "http://192.168.1.100:8787/v1"', 'preset: AIProviderPreset? = nil',
+        'let includeNotes = preset == .localHub', 'includeNotes && entry.note.lowercased()', 'includeNotes && $0.note.lowercased()']);
+    requireWithMutations(journalChecks, ['!AIConfigurationStore.save(invalid)', 'for provider in AIProviderPreset.allCases',
+        'first["note"] == nil', 'row["note"] == (local ?', 'byNote["total_matched"]', 'spending["expense_count"]']);
+});
+
+test('B1 mood edits unlock on revision even at equal counts and changed sleep drops stale stages', () => {
+    const app = read('src/app/ProbeApp.swift');
+    requireWithMutations(app, ['self.journalRevision &+= 1', 'fields["note"] = existingNote',
+        'try db.record(.mood, day: Day.key(date), fields: fields, replacing: existing)']);
+    checkMutations(read('src/app/Views/StatusHomeView.swift'), code => {
+        assert.match(code, /\.onChange\(of: model\.journalRevision\)[^}]*moodBusy = false/);
+        assert.match(code, /\.onChange\(of: dayKey\)[^}]*moodBusy = false/);
+        assert.match(code, /if model\.setQuickMood\(score, on: date, replacing: latestMoodEvent\) != nil \{\s*moodBusy = false/);
+    }, [['model.journalRevision','model.journal.records.count'], ['replacing: latestMoodEvent','replacing: nil'],
+        ['.onChange(of: dayKey)', '.onChange(of: moodScore)']]);
+    const editor = read('src/app/Editor.swift');
+    const stages = ['deep_minutes','core_minutes','rem_minutes','awake_minutes','bedtime','wake_time'];
+    checkMutations(editor, code => {
+        const clear = code.match(/if route\.event != nil && newMinutes != route\.event\?\.payload\["minutes"\] \{\s*for staleKey in (\[.*?\]) \{\s*fields\.removeValue\(forKey: staleKey\)/);
+        assert.ok(clear);
+        assert.deepEqual(JSON.parse(clear[1]).sort(), [...stages].sort());
+    }, [['newMinutes !=', 'newMinutes =='], ['fields.removeValue(forKey: staleKey)', 'break'],
+        ...stages.map(key => [key, 'minutes'])]);
+    requireWithMutations(journalChecks, ['before.records.count == after.records.count', 'after.value(.mood, day: key) == 5']);
+});
+
+test('B1 weather binds cache to location, cancels pending waits and pool releases gestures and flags overflow', () => {
+    const weather = read('src/app/Weather/WeatherService.swift');
+    checkMutations(weather, code => {
+        assert.match(code, /if let existing = report,\s*existing.modeKey == currentModeKey,[^{}]*< cacheTTL/);
+        assert.match(code, /if !enabled \{\s*refreshGen &\+= 1\s*refreshTask\?\.cancel\(\)\s*refreshTask = nil\s*cancelPendingLocationWaits\(\)\s*loading = false/);
+        assert.match(code, /if force \{\s*refreshTask\?\.cancel\(\)\s*cancelPendingLocationWaits\(\)/);
+        assert.match(code, /modeKey: modeKey\s*\)\s*try Task\.checkCancellation\(\)\s*guard self\.refreshGen == gen, self\.isWeatherNetworkEnabled else \{ return \}\s*self.report = fetched/);
+        for (const wait of ['auth','location']) {
+            assert(code.includes('guard !Task.isCancelled, let self, self.refreshGen == gen, let pending = self.' + wait + 'Continuation'));
+        }
+    }, [['existing.modeKey == currentModeKey', 'true'], ['refreshGen &+= 1', 'loading = true'],
+        ['if force {','if !force {'], ['self.refreshGen == gen, self.isWeatherNetworkEnabled', 'true'],
+        ['guard !Task.isCancelled, let self', 'guard let self']]);
+    requireWithMutations(weather, ['selectedCity.map { "city:\\($0.id)" } ?? "gps"', 'report?.modeKey != "city:\\(city.id)"',
+        'report?.modeKey != "gps"', 'let modeKey = currentModeKey', 'modeKey: modeKey,']);
+    const cancel = weather.slice(weather.indexOf('private func cancelPendingLocationWaits'), weather.indexOf('func refresh(force:'));
+    requireWithMutations(cancel, ['authTimeoutTask?.cancel()', 'locationTimeoutTask?.cancel()', 'authContinuation = nil',
+        'locationContinuation = nil', 'pending.resume(returning: manager.authorizationStatus)', 'pending.resume(throwing: CancellationError())']);
+
+    const pool = read('src/app/PoolCalendar.swift');
+    checkMutations(pool, code => {
+        assert.match(code, /\.onChange\(of: gestureScrubbing\)[^}]*isScrubbing = active/);
+        assert.match(code, /\.onDisappear \{[^}]*isScrubbing = false[^}]*rippleStopTask\?\.cancel\(\)[^}]*rippleAnimating = false/);
+        assert.match(code, /let cellIndex = monthCellIndex[\s\S]*TimelineView\([\s\S]*overflowDays: cellIndex\.overflowDays/);
+        assert.match(code, /catch \{\s*overflowDays\.insert\(k\)/);
+        assert.match(code, /if hasOverflow \{\s*Text\("超限"\)/);
+        assert.doesNotMatch(code, /cents\s*\+\s*50/);
+    }, [['isScrubbing = active','isScrubbing = true'], ['overflowDays.insert(k)','internalDays.insert(k)'],
+        ['if hasOverflow {','if false {'], ['cents / 100','(cents + 50) / 100']]);
+    requireWithMutations(pool, ['@GestureState private var gestureScrubbing', '.updating($gestureScrubbing)',
+        'if phase != .active { isScrubbing = false }', 'try LedgerEngine.totals(items)', 'overflowDays.contains(key)',
+        'whole + (remainder >= 50 ? 1 : 0)', 'if !Task.isCancelled { rippleAnimating = false }']);
+    requireWithMutations(journalChecks, ['safe?.expenseCents == Int64.max - 1023', 'busyDay.append(large)', 'Daily amount wrapped']);
 });
