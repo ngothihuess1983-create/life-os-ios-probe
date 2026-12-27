@@ -294,7 +294,7 @@ struct AIAssistantView: View {
         let isUser = msg.role == .user
         return VStack(alignment: isUser ? .trailing : .leading, spacing: 8) {
             if !msg.toolSummaries.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
+                ScrollView(.horizontal) {
                     HStack(spacing: 6) {
                         ForEach(msg.toolSummaries) { tool in
                             HStack(spacing: 4) {
@@ -311,6 +311,7 @@ struct AIAssistantView: View {
                         }
                     }
                 }
+                .scrollIndicators(.hidden)
             }
 
             HStack {
@@ -539,7 +540,7 @@ private struct AIProviderSettingsSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     if !preset.suggestedModels.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
+                        ScrollView(.horizontal) {
                             HStack(spacing: 6) {
                                 ForEach(preset.suggestedModels, id: \.self) { m in
                                     Button(m) { modelName = m }
@@ -549,6 +550,7 @@ private struct AIProviderSettingsSheet: View {
                                 }
                             }
                         }
+                        .scrollIndicators(.hidden)
                         .buttonStyle(.plain)
                     }
                 }

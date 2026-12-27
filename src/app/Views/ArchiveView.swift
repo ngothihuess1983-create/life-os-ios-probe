@@ -39,38 +39,11 @@ struct ArchiveView: View {
     }
 
     private var rawAttributes: (order: Int, build: Int, curiosity: Int, level: Int) {
-        var recordedDays = Set<String>()
-        var buildPoints = 0
-        var curiosityPoints = 0
-        var distinctTags = Set<String>()
-
-        for ev in model.journal.records where ev.fact != .profile {
-            if !ev.businessDate.isEmpty { recordedDays.insert(ev.businessDate) }
-            if ev.fact == .milestone {
-                buildPoints += 3
-            } else if ev.fact == .life {
-                let tag = ev.payload["tag"]?.stringValue ?? ev.note
-                if tag == "build_project" || tag == "client_visit" || ev.note.contains("项目") || ev.note.contains("客户") {
-                    buildPoints += 2
-                } else {
-                    curiosityPoints += 1
-                }
-                if !tag.isEmpty { distinctTags.insert(tag) }
-            }
-        }
-        var distinctCategories = Set<String>()
-        for entry in model.ledger.entries where !entry.voided {
-            recordedDays.insert(entry.businessDate)
-            if !entry.category.isEmpty { distinctCategories.insert(entry.category) }
-        }
-
-        let order = max(floorOrder, recordedDays.count)
-        let build = max(floorBuild, buildPoints)
-        let curiosity = max(floorCuriosity, curiosityPoints + distinctTags.count + distinctCategories.count)
-        let explicitLevel = profileEvent?.payload["level"]?.intValue ?? 1
-        let computedLevel = max(1, 1 + (order + build + curiosity) / 10)
-        let level = max(floorLevel, explicitLevel, computedLevel)
-        return (order, build, curiosity, level)
+        LifeModel.computeArchiveAttributes(
+            journal: model.journal,
+            ledger: model.ledger,
+            floors: (floorOrder, floorBuild, floorCuriosity, floorLevel)
+        )
     }
 
     private func latchMonotonicFloors() {

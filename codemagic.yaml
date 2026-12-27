@@ -7,7 +7,7 @@ workflows:
       xcode: latest
       vars:
         MARKETING_VERSION: "0.2.0"
-        BUILD_NUMBER: "8"
+        BUILD_NUMBER: "9"
     cache:
       cache_paths:
         - $CM_BUILD_DIR/.spm
@@ -89,7 +89,7 @@ workflows:
           python3 scripts/source.py \
             --version "$MARKETING_VERSION" \
             --build-version "$BUILD_NUMBER" \
-            --base-url "http://192.168.31.86:8787/dist" \
+            --base-url "http://192.168.1.100:8787/dist" \
             --ipa dist/LifeOS-full.ipa \
             --flavor full \
             --out dist/source.json

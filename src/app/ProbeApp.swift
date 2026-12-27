@@ -107,8 +107,12 @@ final class LifeModel: ObservableObject {
         }
     }
 
-    /// Monotonic high-water latch updated on every reload so in-place edits never reduce RPG attributes or level.
-    private func latchArchiveHighWaterFloors(journal: Journal, ledger: LedgerSnapshot) {
+    /// Single source of truth for monotonic Archive RPG attributes (shared by reload latch and ArchiveView).
+    static func computeArchiveAttributes(
+        journal: Journal,
+        ledger: LedgerSnapshot,
+        floors: (order: Int, build: Int, curiosity: Int, level: Int)
+    ) -> (order: Int, build: Int, curiosity: Int, level: Int) {
         var recordedDays = Set<String>()
         var buildPoints = 0
         var curiosityPoints = 0
@@ -139,18 +143,28 @@ final class LifeModel: ObservableObject {
             if !entry.category.isEmpty { distinctCategories.insert(entry.category) }
         }
 
-        let defaults = UserDefaults.standard
-        let nextOrder = max(defaults.integer(forKey: "archive.floor.order"), recordedDays.count)
-        let nextBuild = max(defaults.integer(forKey: "archive.floor.build"), buildPoints)
-        let nextCuriosity = max(defaults.integer(forKey: "archive.floor.curiosity"),
-                                curiosityPoints + distinctTags.count + distinctCategories.count)
-        let computedLevel = max(1, 1 + (nextOrder + nextBuild + nextCuriosity) / 10)
-        let nextLevel = max(max(1, defaults.integer(forKey: "archive.floor.level")), profileLevel, computedLevel)
+        let order = max(floors.order, recordedDays.count)
+        let build = max(floors.build, buildPoints)
+        let curiosity = max(floors.curiosity, curiosityPoints + distinctTags.count + distinctCategories.count)
+        let computedLevel = max(1, 1 + (order + build + curiosity) / 10)
+        let level = max(max(1, floors.level), profileLevel, computedLevel)
+        return (order, build, curiosity, level)
+    }
 
-        if nextOrder != defaults.integer(forKey: "archive.floor.order") { defaults.set(nextOrder, forKey: "archive.floor.order") }
-        if nextBuild != defaults.integer(forKey: "archive.floor.build") { defaults.set(nextBuild, forKey: "archive.floor.build") }
-        if nextCuriosity != defaults.integer(forKey: "archive.floor.curiosity") { defaults.set(nextCuriosity, forKey: "archive.floor.curiosity") }
-        if nextLevel != defaults.integer(forKey: "archive.floor.level") { defaults.set(nextLevel, forKey: "archive.floor.level") }
+    /// Monotonic high-water latch updated on every reload so in-place edits never reduce RPG attributes or level.
+    private func latchArchiveHighWaterFloors(journal: Journal, ledger: LedgerSnapshot) {
+        let defaults = UserDefaults.standard
+        let currentFloors = (
+            order: defaults.integer(forKey: "archive.floor.order"),
+            build: defaults.integer(forKey: "archive.floor.build"),
+            curiosity: defaults.integer(forKey: "archive.floor.curiosity"),
+            level: max(1, defaults.integer(forKey: "archive.floor.level"))
+        )
+        let next = Self.computeArchiveAttributes(journal: journal, ledger: ledger, floors: currentFloors)
+        if next.order != currentFloors.order { defaults.set(next.order, forKey: "archive.floor.order") }
+        if next.build != currentFloors.build { defaults.set(next.build, forKey: "archive.floor.build") }
+        if next.curiosity != currentFloors.curiosity { defaults.set(next.curiosity, forKey: "archive.floor.curiosity") }
+        if next.level != currentFloors.level { defaults.set(next.level, forKey: "archive.floor.level") }
     }
 
     private func localizeError(_ error: Error) -> String {

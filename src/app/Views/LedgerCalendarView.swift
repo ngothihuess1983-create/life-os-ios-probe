@@ -330,7 +330,7 @@ private struct WeatherDetailSheet: View {
                 }
 
                 Section("9 种天光氛围预览（Metal 水波着色器）") {
-                    ScrollView(.horizontal, showsIndicators: false) {
+                    ScrollView(.horizontal) {
                         HStack(spacing: 8) {
                             Button("跟随实时") { weather.previewKind = nil }
                                 .font(.caption.weight(.semibold))
@@ -353,6 +353,7 @@ private struct WeatherDetailSheet: View {
                             }
                         }
                     }
+                    .scrollIndicators(.hidden)
                     .buttonStyle(.plain)
                 }
 

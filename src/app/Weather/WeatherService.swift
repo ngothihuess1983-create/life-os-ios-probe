@@ -452,7 +452,9 @@ final class WeatherService: ObservableObject {
         // Round coordinates to ~1.1 km precision before external lookup AND before persisting local cache.
         let roundedLat = (lat * 100).rounded() / 100
         let roundedLon = (lon * 100).rounded() / 100
-        var comps = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
+        guard var comps = URLComponents(string: "https://api.open-meteo.com/v1/forecast") else {
+            throw URLError(.badURL)
+        }
         comps.queryItems = [
             URLQueryItem(name: "latitude", value: String(format: "%.2f", roundedLat)),
             URLQueryItem(name: "longitude", value: String(format: "%.2f", roundedLon)),

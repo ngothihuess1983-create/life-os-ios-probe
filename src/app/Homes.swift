@@ -27,7 +27,7 @@ struct LedgerHome: View {
                 DateRuler(date: $date)
 
                 if Day.allowsYesterday(Date()) {
-                    midnightBanner
+                    MidnightAttributionBanner(date: $date, contextLabel: "记账")
                 }
 
                 OverviewTicketFan(date: date, snapshot: model.ledger, focus: $focus)
@@ -131,34 +131,6 @@ struct LedgerHome: View {
             RecurringManagerSheet().privacyCurtain()
         }
         .onChange(of: model.today) { old, _ in if Day.key(date) == old { date = Date() } }
-    }
-
-    private var midnightBanner: some View {
-        let cal = Day.calendar()
-        let isToday = cal.isDateInToday(date)
-        let isYesterday = cal.isDateInYesterday(date)
-        let text = isToday ? "凌晨时段 · 当前记账默认归属今天" : (isYesterday ? "凌晨时段 · 当前记账归属昨天" : "凌晨时段 · 当前查看 \(Day.key(date))")
-        return HStack(spacing: 8) {
-            Image(systemName: "moon.zzz")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(PaperPalette.accent(scheme))
-            Text(text)
-                .font(.caption.weight(.medium))
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-            Spacer()
-            Button(isToday ? "改算昨天" : "切回今天") {
-                withAnimation(reduce ? nil : .snappy) {
-                    date = isToday ? Day.offset(-1, from: Date()) : Date()
-                }
-            }
-            .font(.caption.weight(.bold))
-            .foregroundStyle(PaperPalette.accent(scheme))
-            .layoutPriority(1)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }
 

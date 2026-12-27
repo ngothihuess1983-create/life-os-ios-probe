@@ -60,18 +60,8 @@ struct LedgerEntryEditor: View {
     }
 
     /// Real-time account balances strictly as of `model.today` to stay consistent with `WalletStackView`.
-    private var asOfTodayLedger: LedgerSnapshot {
-        var copy = model.ledger
-        copy.entries = model.ledger.entries.filter { $0.businessDate <= model.today }
-        return copy
-    }
-
     private var balanceResult: (values: [String: Int64]?, failed: Bool) {
-        do {
-            return (try LedgerEngine.balances(asOfTodayLedger), false)
-        } catch {
-            return (nil, true)
-        }
+        LedgerFormat.asOfTodayBalances(in: model.ledger, todayKey: model.today)
     }
 
     private var activeAccounts: [LedgerAccount] {
@@ -722,7 +712,7 @@ struct LedgerEntryEditor: View {
         let br = balanceResult
         return VStack(alignment: .leading, spacing: 6) {
             Text(title).font(.caption.weight(.bold)).foregroundStyle(.secondary)
-            ScrollView(.horizontal, showsIndicators: false) {
+            ScrollView(.horizontal) {
                 HStack(spacing: 8) {
                     ForEach(accounts) { acc in
                         let selected = selectedId.wrappedValue == acc.id
@@ -757,6 +747,7 @@ struct LedgerEntryEditor: View {
                     }
                 }
             }
+            .scrollIndicators(.hidden)
         }
     }
 

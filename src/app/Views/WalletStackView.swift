@@ -20,23 +20,12 @@ struct WalletStackView: View {
         model.ledger.accounts.filter(\.archived)
     }
 
-    /// Real-time balances strictly as of `model.today` so future-dated entries align with `LedgerEngine.projection`.
-    private var asOfTodayLedger: LedgerSnapshot {
-        var copy = model.ledger
-        copy.entries = model.ledger.entries.filter { $0.businessDate <= model.today }
-        return copy
-    }
-
     private var futureDatedEntryCount: Int {
         model.ledger.entries.filter { !$0.voided && $0.businessDate > model.today }.count
     }
 
     private var balanceResult: (values: [String: Int64]?, failed: Bool) {
-        do {
-            return (try LedgerEngine.balances(asOfTodayLedger), false)
-        } catch {
-            return (nil, true)
-        }
+        LedgerFormat.asOfTodayBalances(in: model.ledger, todayKey: model.today)
     }
 
     private var frontAccount: LedgerAccount? {
@@ -597,7 +586,7 @@ private struct PhysicalWalletCard: View {
             }
         }
         .frame(height: 200)
-        .coordinateSpace(name: "peelCard")
+        .coordinateSpace(.named("peelCard"))
         .task(id: account.customPhotoPath) {
             loadedAvatar = await AccountPhotoStore.loadImageAsync(named: account.customPhotoPath)
         }
@@ -818,7 +807,7 @@ struct AccountEditorSheet: View {
             Form {
                 Section("搜索银行 / 钱包预设") {
                     TextField("搜招商、微信、支付宝、工行、白卡…", text: $bankQuery)
-                    ScrollView(.horizontal, showsIndicators: false) {
+                    ScrollView(.horizontal) {
                         HStack(spacing: 8) {
                             ForEach(BrandCatalog.searchBanks(bankQuery)) { preset in
                                 Button {
@@ -842,6 +831,7 @@ struct AccountEditorSheet: View {
                             }
                         }
                     }
+                    .scrollIndicators(.hidden)
                 }
 
                 Section("基本信息") {
@@ -868,7 +858,7 @@ struct AccountEditorSheet: View {
                 }
 
                 Section("卡片颜色与自定义头像") {
-                    ScrollView(.horizontal, showsIndicators: false) {
+                    ScrollView(.horizontal) {
                         HStack(spacing: 10) {
                             ForEach(BrandCatalog.cardSwatches, id: \.self) { hex in
                                 Button { colorHex = hex } label: {
@@ -885,6 +875,7 @@ struct AccountEditorSheet: View {
                         }
                         .padding(.vertical, 4)
                     }
+                    .scrollIndicators(.hidden)
 
                     HStack {
                         PhotosPicker(selection: $photoItem, matching: .images, preferredItemEncoding: .current) {

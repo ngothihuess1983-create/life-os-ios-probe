@@ -398,7 +398,7 @@ struct OverviewDrawerView: View {
             }
             .buttonStyle(.plain)
 
-            ScrollView(.horizontal, showsIndicators: false) {
+            ScrollView(.horizontal) {
                 HStack(spacing: 8) {
                     ForEach(DrawerFilter.allCases) { item in
                         Button {
@@ -420,6 +420,7 @@ struct OverviewDrawerView: View {
                     }
                 }
             }
+            .scrollIndicators(.hidden)
 
             let grouped = groupedEntries
             if grouped.groups.isEmpty {

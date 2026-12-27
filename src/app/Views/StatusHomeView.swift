@@ -135,7 +135,7 @@ struct StatusHomeView: View {
                 DateRuler(date: $date)
 
                 if Day.allowsYesterday(Date()) {
-                    midnightBanner
+                    MidnightAttributionBanner(date: $date, contextLabel: "状态")
                 }
 
                 #if LIFEOS_FULL_TARGET && canImport(HealthKit)
@@ -208,36 +208,6 @@ struct StatusHomeView: View {
         } message: { event in
             Text("\(event.businessDate) · \(event.note)")
         }
-    }
-
-    private var midnightBanner: some View {
-        let cal = Day.calendar()
-        let isToday = cal.isDateInToday(date)
-        let isYesterday = cal.isDateInYesterday(date)
-        let text: String = isToday
-            ? "凌晨时段 · 当前默认归属今天"
-            : (isYesterday ? "凌晨时段 · 当前已归属昨天 (\(dayKey))" : "凌晨时段 · 当前查看 \(dayKey)")
-        return HStack(spacing: 8) {
-            Image(systemName: "moon.zzz")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(PaperPalette.accent(scheme))
-            Text(text)
-                .font(.caption.weight(.medium))
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-            Spacer()
-            Button(isToday ? "改算昨天" : "切回今天") {
-                withAnimation(reduce ? nil : .snappy) {
-                    date = isToday ? Day.offset(-1, from: Date()) : Date()
-                }
-            }
-            .font(.caption.weight(.bold))
-            .foregroundStyle(PaperPalette.accent(scheme))
-            .layoutPriority(1)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     #if LIFEOS_FULL_TARGET && canImport(HealthKit)
