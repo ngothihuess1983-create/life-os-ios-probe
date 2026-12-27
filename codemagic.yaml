@@ -1,0 +1,92 @@
+workflows:
+  life-os-p0-probe:
+    name: Life OS P0 iOS Probe (Base + Full + Unsigned IPA)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+      vars:
+        MARKETING_VERSION: "0.1.0"
+        BUILD_NUMBER: "1"
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/.spm
+    scripts:
+      - name: Check Xcode and install XcodeGen
+        script: |
+          set -euo pipefail
+          xcodebuild -version
+          brew install xcodegen
+          xcodegen --version
+      - name: Generate Xcode project and resolve GRDB SwiftPM
+        script: |
+          set -euo pipefail
+          mkdir -p generated
+          xcodegen generate --spec project.yml
+          xcodebuild -resolvePackageDependencies \
+            -project LifeOSProbe.xcodeproj \
+            -scheme LifeOSFull \
+            -clonedSourcePackagesDirPath .spm
+      - name: Build LifeOSBase (device arm64, unsigned)
+        script: |
+          set -euo pipefail
+          xcodebuild build \
+            -project LifeOSProbe.xcodeproj \
+            -scheme LifeOSBase \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/base \
+            -clonedSourcePackagesDirPath .spm \
+            MARKETING_VERSION="$MARKETING_VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+      - name: Build LifeOSFull + LifeOSWidget (device arm64, unsigned)
+        script: |
+          set -euo pipefail
+          xcodebuild build \
+            -project LifeOSProbe.xcodeproj \
+            -scheme LifeOSFull \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/full \
+            -clonedSourcePackagesDirPath .spm \
+            MARKETING_VERSION="$MARKETING_VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+      - name: Package Base, Full (ad-hoc with entitlements), Unsigned IPAs and source.json
+        script: |
+          set -euo pipefail
+          chmod +x scripts/package.sh
+          mkdir -p dist
+
+          BASE_APP="build/base/Build/Products/Release-iphoneos/LifeOS.app"
+          FULL_APP="build/full/Build/Products/Release-iphoneos/LifeOS.app"
+
+          test -d "$BASE_APP"
+          test -d "$FULL_APP"
+          test -d "$FULL_APP/PlugIns/LifeOSWidget.appex"
+
+          ./scripts/package.sh "$FULL_APP" "dist/LifeOS-unsigned.ipa" unsigned
+          ./scripts/package.sh "$BASE_APP" "dist/LifeOS-base.ipa" adhoc entitlements/LifeOSBase.entitlements
+          ./scripts/package.sh "$FULL_APP" "dist/LifeOS-full.ipa" adhoc entitlements/LifeOSFull.entitlements entitlements/LifeOSWidget.entitlements
+          cp assets/icon.png dist/icon.png
+
+          python3 scripts/source.py \
+            --version "$MARKETING_VERSION" \
+            --build-version "$BUILD_NUMBER" \
+            --base-url "http://192.168.31.86:8787/dist" \
+            --ipa dist/LifeOS-full.ipa \
+            --flavor full \
+            --out dist/source.json
+    artifacts:
+      - dist/LifeOS-base.ipa
+      - dist/LifeOS-full.ipa
+      - dist/LifeOS-unsigned.ipa
+      - dist/source.json
+      - dist/icon.png
