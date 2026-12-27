@@ -88,33 +88,13 @@ public enum AppGroupResolver {
 /// Eliminates multi-process SQLite contention between main app and widget extension.
 public struct WidgetSnapshot: Codable, Sendable, Equatable {
     public let updatedAtMs: Int64
-    public let probeToken: String
-    public let totalEvents: Int
+
+    public let businessDate: String
+    public let hidden: Bool
+    public let appliedCommands: [String]
     public let todaySmokeCount: Int?
     public let todaySpendCents: Int?
     public let sleepMinutes: Int?
-    public let lastSyncNote: String
-    public let resolvedGroupId: String
-
-    public init(
-        updatedAtMs: Int64,
-        probeToken: String,
-        totalEvents: Int,
-        todaySmokeCount: Int?,
-        todaySpendCents: Int?,
-        sleepMinutes: Int?,
-        lastSyncNote: String,
-        resolvedGroupId: String
-    ) {
-        self.updatedAtMs = updatedAtMs
-        self.probeToken = probeToken
-        self.totalEvents = totalEvents
-        self.todaySmokeCount = todaySmokeCount
-        self.todaySpendCents = todaySpendCents
-        self.sleepMinutes = sleepMinutes
-        self.lastSyncNote = lastSyncNote
-        self.resolvedGroupId = resolvedGroupId
-    }
 }
 
 /// Lightweight command file dropped by Widget/Intent into shared container inbox
@@ -126,6 +106,7 @@ public struct PendingCommand: Codable, Sendable, Identifiable {
     public let entityId: String
     public let occurredAtMs: Int64
     public let payload: String
+    public let timezone: String?
 
     public init(commandId: String = UUID().uuidString.lowercased(), kind: String, entityId: String, occurredAtMs: Int64, payload: String) {
         self.commandId = commandId
@@ -133,6 +114,7 @@ public struct PendingCommand: Codable, Sendable, Identifiable {
         self.entityId = entityId
         self.occurredAtMs = occurredAtMs
         self.payload = payload
+        self.timezone = TimeZone.current.identifier
     }
 }
 

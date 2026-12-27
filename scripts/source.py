@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate an AltStore Classic compatible source.json for Life OS P0 Probe."""
+"""Generate an AltStore Classic compatible source.json for Life OS P1."""
 
 import argparse
 import datetime
@@ -29,12 +29,12 @@ def build_source(
             "com.apple.developer.healthkit",
         ]
         privacy["NSHealthShareUsageDescription"] = (
-            "Life OS 仅只读读取你的睡眠样本，用于本地记录作息并在无数据时保持未知状态。"
+            "Life OS 只读睡眠、步数、活动能量与锻炼分钟，用于每日记录和趋势。配对后汇总值会同步到家庭局域网。"
         )
 
     return {
         "name": "Life OS Personal Source",
-        "subtitle": "Local-first personal iOS Life OS (P0 Probe)",
+        "subtitle": "Local-first personal iOS Life OS (P1)",
         "description": "Personal OTA distribution source for AltStore Classic / SideStore.",
         "identifier": "com.savepoint26.lifeos.source",
         "iconURL": f"{base}/icon.png",
@@ -44,8 +44,8 @@ def build_source(
                 "name": "Life OS",
                 "bundleIdentifier": "com.savepoint26.lifeos.probe",
                 "developerName": "savepoint26",
-                "subtitle": "本地优先生活记录 + 局域网同步探针",
-                "localizedDescription": "个人自用 Life OS P0 真机探针：验证免费重签、动态 ALTAppGroups、Widget 快照、AppIntents、HealthKit 与局域网双端同步。",
+                "subtitle": "本地优先生活记录 + 局域网同步",
+                "localizedDescription": "个人自用 Life OS P1，记录状态、消费与生活存档。",
                 "iconURL": f"{base}/icon.png",
                 "tintColor": "#1C1C1E",
                 "category": "lifestyle",
@@ -54,7 +54,7 @@ def build_source(
                         "version": version,
                         "buildVersion": build_version,
                         "date": today_iso,
-                        "localizedDescription": f"P0 Probe ({flavor}) automated build.",
+                        "localizedDescription": f"P1 ({flavor}) automated build.",
                         "downloadURL": f"{base}/{ipa_path.name}",
                         "size": size_bytes,
                         "minOSVersion": "18.0",
@@ -72,8 +72,8 @@ def build_source(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--version", default="0.1.0")
-    parser.add_argument("--build-version", default="1")
+    parser.add_argument("--version", default="0.2.0")
+    parser.add_argument("--build-version", default="6")
     parser.add_argument("--base-url", required=True, help="Direct HTTPS/LAN base URL hosting the IPA & icon")
     parser.add_argument("--ipa", required=True, type=Path)
     parser.add_argument("--flavor", choices=["base", "full"], default="full")

@@ -1,113 +1,152 @@
 import SwiftUI
 import WidgetKit
+import AppIntents
+
+struct AddSmokeIntent: AppIntent {
+    static let title: LocalizedStringResource = "今天记烟 +1"
+    static let openAppWhenRun = false
+
+    func perform() async throws -> some IntentResult {
+        let now = Date()
+        let payload: [String: JSONValue] = [
+            "count": .int(1), "business_date": .string(Day.key(now)), "source": .string("widget")
+        ]
+        let command = PendingCommand(kind: "smoke", entityId: "smoke-\(UUID().uuidString.lowercased())",
+                                     occurredAtMs: Int64(now.timeIntervalSince1970 * 1000),
+                                     payload: String(decoding: try JSONEncoder().encode(payload), as: UTF8.self))
+        _ = try SnapshotStore.enqueueCommand(command)
+        WidgetCenter.shared.reloadTimelines(ofKind: "LifeOSProbeWidget")
+        return .result()
+    }
+}
 
 struct ProbeEntry: TimelineEntry {
     let date: Date
-    let resolution: AppGroupResolution
-    let snapshot: WidgetSnapshot?
+    let hidden: Bool
+    let available: Bool
+    let smoke: Int?
+    let spend: Int?
+    let sleep: Int?
 }
 
 struct ProbeTimelineProvider: TimelineProvider {
     func placeholder(in context: Context) -> ProbeEntry {
-        ProbeEntry(
-            date: Date(),
-            resolution: AppGroupResolver.resolve(),
-            snapshot: WidgetSnapshot(
-                updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
-                probeToken: "DEMO01",
-                totalEvents: 12,
-                todaySmokeCount: 2,
-                todaySpendCents: 2800,
-                sleepMinutes: nil,
-                lastSyncNote: "占位快照",
-                resolvedGroupId: AppGroupResolver.defaultGroupId
-            )
-        )
+        ProbeEntry(date: Date(), hidden: false, available: true, smoke: nil, spend: nil, sleep: nil)
+    }
+
+    private func entry(_ date: Date) -> ProbeEntry {
+        let resolution = AppGroupResolver.resolve()
+        let day = Day.key(date)
+        let pending = SnapshotStore.drainCommands(resolution: resolution)
+        let snapshot = SnapshotStore.readSnapshot(resolution: resolution)
+        let current = snapshot?.businessDate == day ? snapshot : nil
+        let applied = Set(snapshot?.appliedCommands ?? [])
+        let extra = pending.filter { item in
+            let command = item.1
+            guard command.kind == "smoke", !applied.contains(command.commandId),
+                  let payload = try? JSONDecoder().decode([String: JSONValue].self, from: Data(command.payload.utf8))
+            else { return false }
+            return payload["business_date"]?.stringValue == day
+        }.count
+        let smoke = extra > 0 ? (current?.todaySmokeCount ?? 0) + extra : current?.todaySmokeCount
+        return ProbeEntry(date: date, hidden: snapshot?.hidden ?? false,
+                          available: resolution.isAvailable, smoke: smoke,
+                          spend: current?.todaySpendCents, sleep: current?.sleepMinutes)
     }
 
     func getSnapshot(in context: Context, completion: @escaping (ProbeEntry) -> Void) {
-        let res = AppGroupResolver.resolve()
-        completion(ProbeEntry(date: Date(), resolution: res, snapshot: SnapshotStore.readSnapshot(resolution: res)))
+        completion(entry(Date()))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<ProbeEntry>) -> Void) {
-        let res = AppGroupResolver.resolve()
-        let entry = ProbeEntry(date: Date(), resolution: res, snapshot: SnapshotStore.readSnapshot(resolution: res))
-        let nextRefresh = Calendar.current.date(byAdding: .minute, value: 15, to: Date()) ?? Date().addingTimeInterval(900)
-        completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
+        let now = Date()
+        let midnight = Day.nextMidnight(now)
+        completion(Timeline(entries: [entry(now), entry(midnight)], policy: .after(midnight)))
     }
 }
 
 struct ProbeWidgetView: View {
+    @Environment(\.widgetFamily) private var family
+    @Environment(\.colorScheme) private var scheme
     let entry: ProbeEntry
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Life OS · P0")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(entry.resolution.isAvailable ? "组容器 OK" : "组容器缺失")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(entry.resolution.isAvailable ? .green : .orange)
-            }
+    private var smoke: String { entry.smoke.map { "\($0) 支" } ?? "未知" }
+    private var spend: String { entry.spend.map(Day.money) ?? "未知" }
+    private var sleep: String { entry.sleep.map { "\($0) 分" } ?? "未知" }
 
-            if let snap = entry.snapshot {
-                HStack(spacing: 12) {
-                    metric("烟", snap.todaySmokeCount.map { "\($0)" } ?? "未知")
-                    metric("消费", snap.todaySpendCents.map { String(format: "¥%.2f", Double($0) / 100.0) } ?? "未知")
-                    metric("睡眠", snap.sleepMinutes.map { "\($0)m" } ?? "未知")
+    var body: some View {
+        Group {
+            if !entry.available {
+                Text("共享容器不可用").font(.caption)
+            } else if entry.hidden {
+                Label("已隐藏", systemImage: "lock")
+            } else if family == .accessoryInline {
+                Text("烟 \(smoke) · \(spend)")
+            } else if family == .accessoryCircular {
+                VStack(spacing: 0) {
+                    Image(systemName: "flame")
+                    Text(smoke).font(.caption.bold())
                 }
-                Spacer(minLength: 2)
-                HStack {
-                    Text("探针码 \(snap.probeToken) · 共\(snap.totalEvents)条")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                    Spacer()
+            } else if family == .accessoryRectangular {
+                VStack(alignment: .leading) {
+                    Text("烟 \(smoke)   \(spend)").bold()
+                    Text("睡眠 \(sleep)").font(.caption)
                 }
-                Text(snap.lastSyncNote)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
             } else {
-                Text("暂无快照（请先打开主 App 写入）")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text("Group: \(entry.resolution.groupId)")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(entry.date, format: .dateTime.month().day()).font(.caption.weight(.semibold))
+                        Spacer()
+                        Image(systemName: "ticket")
+                    }.foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    if family == .systemMedium {
+                        HStack {
+                            metric("抽烟", smoke)
+                            Spacer()
+                            metric("睡眠", sleep)
+                            Spacer()
+                            metric("消费", spend)
+                        }
+                        Button(intent: AddSmokeIntent()) {
+                            Label("今天记烟 +1", systemImage: "plus.circle").frame(maxWidth: .infinity)
+                        }.buttonStyle(.bordered)
+                    } else {
+                        Text(spend).font(.title2.bold())
+                        Text("烟  \(smoke)").font(.subheadline)
+                        Text("睡眠  \(sleep)").font(.subheadline)
+                    }
+                }
             }
         }
-        .padding(12)
-        .containerBackground(.fill.tertiary, for: .widget)
+        .fontDesign(.rounded).monospacedDigit().lineLimit(1).minimumScaleFactor(0.6)
+        .containerBackground(for: .widget) {
+            if family == .systemSmall || family == .systemMedium {
+                scheme == .dark
+                    ? Color(red: 0.16, green: 0.15, blue: 0.135)
+                    : Color(red: 1, green: 0.989, blue: 0.969)
+            } else {
+                Color.clear
+            }
+        }
     }
 
-    private func metric(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label).font(.caption2).foregroundStyle(.secondary)
-            Text(value).font(.subheadline.weight(.semibold)).monospacedDigit()
+    private func metric(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.headline)
         }
     }
 }
 
 @main
-struct LifeOSProbeWidgetBundle: WidgetBundle {
-    var body: some Widget {
-        LifeOSProbeWidget()
-    }
-}
-
 struct LifeOSProbeWidget: Widget {
-    let kind: String = "LifeOSProbeWidget"
-
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: kind, provider: ProbeTimelineProvider()) { entry in
+        StaticConfiguration(kind: "LifeOSProbeWidget", provider: ProbeTimelineProvider()) { entry in
             ProbeWidgetView(entry: entry)
         }
-        .configurationDisplayName("Life OS 状态探针")
-        .description("读取主程序原子快照，验证 AltStore 动态 App Groups 与离线状态展示。")
-        .supportedFamilies([.systemSmall, .systemMedium])
+        .configurationDisplayName("Life OS")
+        .description("今日记录。中号可记烟，打开应用时写入本地账本。")
+        .supportedFamilies([.systemSmall, .systemMedium, .accessoryInline, .accessoryCircular, .accessoryRectangular])
     }
 }

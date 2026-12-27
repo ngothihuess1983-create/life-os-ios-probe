@@ -3,7 +3,7 @@ options:
   bundleIdPrefix: com.savepoint26
   deploymentTarget:
     iOS: "18.0"
-  xcodeVersion: "27.0"
+  xcodeVersion: "27.2"
   createIntermediateGroups: true
   defaultConfig: Release
 
@@ -17,8 +17,8 @@ settings:
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: minimal
     TARGETED_DEVICE_FAMILY: "1"
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "6"
     GENERATE_INFOPLIST_FILE: NO
     CODE_SIGNING_ALLOWED: NO
     CODE_SIGNING_REQUIRED: NO
@@ -116,7 +116,7 @@ targets:
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         NSLocalNetworkUsageDescription: "Life OS 需要访问家庭局域网以与本机 Windows Hub 双向同步生活记录与实时通知。"
-        NSHealthShareUsageDescription: "Life OS 仅只读读取你的睡眠样本，用于本地记录作息并在无数据时保持未知状态。"
+        NSHealthShareUsageDescription: "Life OS 只读睡眠、步数、活动能量与锻炼分钟，用于每日记录和趋势。配对后汇总值会同步到家庭局域网。"
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
           NSExceptionDomains:

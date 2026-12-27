@@ -1,25 +1,23 @@
-# Life OS — iOS P0 真机探针工程（脱敏构建仓）
+# Life OS · iOS P1 0.2.0
 
-本目录是**独立可推送至 GitHub 的脱敏 iOS 源码根目录**（严禁放入个人 SQLite、Token、账单、日志或 `daily/`/`memory/` 任何文件）。
+以 iOS 18 为最低版本，使用 Swift 6、XcodeGen、GRDB 7.10.0。保留原 Bundle ID、数据库位置、副本标识和 App Group 解析路径。升级仅追加本机截图表，未清空旧数据。公开源码中不要放设备数据库、配对信息、截图、签名文件或第三方安装包。
 
-## 1. 本地 Windows 无需 Mac 的云端编译流程
+## 三个入口
 
-1. 将本 `ios/` 目录初始化为独立的 GitHub 仓库（公开仓可无限免费使用 `xcode-27` 云端 Mac；私有仓使用月度免费额度）。
-2. 在 GitHub 仓库页面进入 **Actions → Life OS P0 iOS Probe Build → Run workflow**：
-   - `version`：`0.1.0`
-   - `build_number`：`1`
-   - 若希望直接用 AltStore 订阅源下载，勾选 `publish_release = true`（会发布 GitHub Release 生成直链）。
-3. 构建完成后下载产出包：
-   - `LifeOS-base.ipa`：无扩展基础版（验 P0-01 首次安装与离线 SQLite）
-   - `LifeOS-full.ipa`：含 `LifeOSWidget` + `App Groups` + `HealthKit`（同主 Bundle ID，验 P0-02 覆盖升级保数据与 P0-03~06）
-   - `LifeOS-unsigned.ipa`：纯无签名对照包（排障用）
-   - `source.json`：AltStore Classic 订阅源
+- 状态页用刻度选日，切换睡眠、活动、心情、抽烟和屏幕时间。点票面看当天明细和 7／30 日趋势。空值断线，明确的 0 单独绘制。
+- 记账页点票扇查看账单，可手记或从系统照片选择器读取截图。系统圆体数字配中文系统字体，票边、纸纹、水波和阴影均由本项目绘制。iOS 26 起使用系统玻璃，旧系统使用材质背景。
+- 存档页点日期或长按约 0.2 秒拖选，打开当天记录。右上角可写记事、里程碑和人物档案。档案与历史里可核对草稿、选择冲突版本、编辑和作废。版本历史保留旧内容。
 
-## 2. 真机安装与局域网联调（AltStore Classic + Windows AltServer）
+## 日期、同步与隐私
 
-1. 先导入安装 `LifeOS-base.ipa`，启动后点「记录抽烟 +1」确认离线写入成功；
-2. 再导入安装 `LifeOS-full.ipa` 覆盖升级，确认原本地记录完整保留、主界面显示 `LifeOSFull` 且动态解析出 `ALTAppGroups`；
-3. 在手机桌面添加「Life OS 状态探针」小组件，点主 App「刷新随机探针码」，核对小组件显示一致；
-4. 在 Windows 启动 `hub/`，将局域网地址（如 `http://192.168.31.86:8787`）与 32 字节 Bearer Token 填入手机 App，依次验证 `/health`、`/sync`、WS 实时刷新与 HealthKit / 快捷指令。
+- 归属日写入 payload.business_date。0 点换日，凌晨 4 点前可一键记在昨天。旧记录按事件时区换算。抽烟与消费按日求和，其余数值取当日最新有效样本，同一时刻按 event_id 降序。无值为 null。
+- 同步使用冻结的九字段 sync-v1。设置里配置家庭网地址和配对密钥，仅限可信局域网。健康汇总值也参与同步。编辑和作废都追加事件，冲突实体在人工选择之前不计入统计。合并时引用全部当前分支，payload.resolved_kind 保留所选类型。
+- Base 支持快捷指令导入睡眠。Full 可在设置中授权睡眠、步数、活动能量和锻炼分钟。睡眠窗口为昨晚 18 点至读取时刻，重叠区间取并集。活动从本地零点累计。
+- 快捷指令可将截图交给「识别消费或屏幕时间截图」。按类型和原始文件 SHA-256 去重。低置信、歧义和疑似退款仅留本机草稿。确认后同步结构化值和指纹，不保存图片或 OCR 全文。设置中的耗时从取得图片字节计至数据库提交，不含系统调度和选图。
+- Full 内嵌一个 Widget 扩展。中号「今天记烟 +1」先写共享收件箱，主应用下次刷新时幂等入库。桌面、锁屏和后台预览默认正常显示。设置可手动隐藏，组件刷新时机和背景外观受系统控制。
 
-> **注意**：如家用路由器分配给电脑的局域网 IP 不是 `192.168.31.86`，请在 `project.yml` 的 `NSExceptionDomains` 中同步更新为固定 DHCP 保留 IP 后重新触发构建。
+## 本地复核
+
+1. Windows 或 macOS 有 Node 24 和可解析的 yaml 2 模块时运行 `node --test scripts/check-p1.mjs`。覆盖 YAML、三目标条件分支与本地符号、Metal 入口、SQLite 查询及反例。有同级 hub 源码时还会在内存回放十类事件与合并。
+2. Mac 上用 Xcode 27.2 运行 `bash scripts/apple-check.sh`。检查三个目标的 Swift 解析、Metal 编译、纯 Swift 日期与投影、截图分类样例。这一步不含 iOS SDK 完整类型检查。
+3. 经独立复核后用 XcodeGen 生成 LifeOSProbe.xcodeproj。按 codemagic.yaml 分别构建 LifeOSBase 和 LifeOSFull，后者应包含 LifeOSWidget.appex。检查安装包权限与覆盖升级，再到真机验证快速录入、识别耗时、健康权限、组件跨日与断网恢复。

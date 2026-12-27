@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import Combine
 
 /// Minimal Keychain wrapper for storing the 32-byte Bearer Token outside UserDefaults.
 public enum TokenKeychain {
@@ -102,7 +103,7 @@ public final class HubClient: ObservableObject {
         isForeground = active
         if active {
             connectWS()
-            Task { await syncNow() }
+            // LifeModel runs catch-up after committing any pending widget commands.
         } else {
             disconnectWS(reason: "backgrounded")
         }
@@ -167,7 +168,6 @@ public final class HubClient: ObservableObject {
     }
 
     private func performSingleSyncCycle() async -> Bool {
-        _ = store.drainInboxCommands()
         guard let url = endpointURL("/sync") else {
             lastSyncStatus = "拒绝连接：仅允许家庭内网地址 (RFC1918/回环)"
             onDataChanged?()
@@ -214,7 +214,8 @@ public final class HubClient: ObservableObject {
                 }
 
                 let reply = try JSONDecoder().decode(SyncResponse.self, from: data)
-                guard reply.version == 1 else {
+                guard reply.version == 1, reply.events.count <= 128,
+                      reply.have.allSatisfy({ SyncEvent.validID($0.key) && (0...9_007_199_254_740_991).contains($0.value) }) else {
                     lastSyncStatus = "协议版本不匹配 (v\(reply.version))"
                     onDataChanged?()
                     return false

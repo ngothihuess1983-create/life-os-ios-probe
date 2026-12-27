@@ -1,16 +1,16 @@
-name: Life OS P0 iOS Probe Build
+name: Life OS P1 iOS Build
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Marketing version (e.g. 0.1.0)"
+        description: "Marketing version (e.g. 0.2.0)"
         required: false
-        default: "0.1.0"
+        default: "0.2.0"
       build_number:
         description: "Build number (integer)"
         required: false
-        default: "1"
+        default: "6"
       source_base_url:
         description: "Direct base URL for AltStore source.json (defaults to GitHub Release download URL)"
         required: false
@@ -115,7 +115,7 @@ jobs:
 
       - name: Generate AltStore Classic source.json
         run: |
-          TAG="p0-v${{ inputs.version }}-b${{ inputs.build_number }}"
+          TAG="p1-v${{ inputs.version }}-b${{ inputs.build_number }}"
           BASE_URL="${{ inputs.source_base_url }}"
           if [ -z "$BASE_URL" ]; then
             BASE_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}"
@@ -128,10 +128,10 @@ jobs:
             --flavor full \
             --out dist/source.json
 
-      - name: Upload P0 build artifacts
+      - name: Upload P1 build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: lifeos-p0-v${{ inputs.version }}-b${{ inputs.build_number }}
+          name: lifeos-p1-v${{ inputs.version }}-b${{ inputs.build_number }}
           path: dist/
 
       - name: Publish GitHub Release (optional, for direct AltStore download)
@@ -139,8 +139,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="p0-v${{ inputs.version }}-b${{ inputs.build_number }}"
+          TAG="p1-v${{ inputs.version }}-b${{ inputs.build_number }}"
           gh release create "$TAG" dist/* \
-            --title "Life OS P0 Probe ${TAG}" \
-            --notes "Automated P0 Probe build (LifeOS-base.ipa, LifeOS-full.ipa, LifeOS-unsigned.ipa, source.json)." \
+            --title "Life OS P1 ${TAG}" \
+            --notes "Automated P1 build (LifeOS-base.ipa, LifeOS-full.ipa, LifeOS-unsigned.ipa, source.json)." \
             || gh release upload "$TAG" dist/* --clobber

@@ -1,6 +1,6 @@
 import Foundation
 import GRDB
-#if LIFEOS_FULL_TARGET
+#if LIFEOS_FULL_TARGET && canImport(WidgetKit)
 import WidgetKit
 #endif
 
@@ -19,20 +19,6 @@ public enum ProbeStoreError: LocalizedError {
             return "invalid_parent: \(detail)"
         }
     }
-}
-
-public struct StoredSummary: Sendable, Equatable {
-    public let originId: String
-    public let totalEvents: Int
-    /// Nil means no smoke fact logged today (unknown, never coerced to 0).
-    public let todaySmokeCount: Int?
-    /// Nil means no expense logged today (unknown, never coerced to 0).
-    public let todaySpendCents: Int?
-    /// Nil means sleep unknown / empty / explicitly cleared to null.
-    public let latestSleepMinutes: Int?
-    public let conflictCount: Int
-    public let watermarks: [String: Int64]
-    public let recentEvents: [SyncEvent]
 }
 
 /// Single-writer local SQLite store (GRDB DatabasePool, WAL mode) aligned with `hub/docs/sync-v1.md`.
@@ -122,6 +108,9 @@ public final class ProbeStore: @unchecked Sendable {
                 );
             """)
         }
+        migrator.registerMigration("v2_local_captures") { db in
+            try db.execute(sql: "CREATE TABLE captures(fingerprint TEXT PRIMARY KEY, draft BLOB)")
+        }
         try migrator.migrate(pool)
     }
 
@@ -142,14 +131,15 @@ public final class ProbeStore: @unchecked Sendable {
 
     /// Appends a new local event atomically (origin_seq = contiguous cursor + 1 + insert + cursor update).
     @discardableResult
-    public func appendLocalEvent(
+    func appendLocalEvent(
         kind: String,
         entityId: String,
         parents: [String] = [],
         occurredAt: String = SyncDateCodec.nowUTCISO8601(),
         timezone: String = TimeZone.current.identifier,
         payload: [String: JSONValue],
-        explicitEventId: String? = nil
+        explicitEventId: String? = nil,
+        capture: CaptureDraft? = nil
     ) throws -> SyncEvent {
         let parentsJSON = try Self.encodeJSON(parents)
         let payloadJSON = try Self.encodeJSON(payload)
@@ -170,6 +160,20 @@ public final class ProbeStore: @unchecked Sendable {
                 throw ProbeStoreError.eventTampered(eventId)
             }
 
+            let heads = try Self.heads(db, entity: entityId)
+            guard heads.map(\.eventId).sorted() == parents.sorted() else { throw JournalError.stale }
+            if let capture {
+                if capture.needsReview {
+                    try db.execute(sql: """
+                        UPDATE captures SET draft = NULL WHERE fingerprint = ?1 AND draft IS NOT NULL
+                        AND NOT EXISTS (SELECT 1 FROM events WHERE json_extract(payload, '$.fingerprint') = ?1)
+                        """, arguments: [capture.id])
+                    guard db.changesCount == 1 else { throw JournalError.duplicate }
+                } else {
+                    guard try !Self.containsCapture(db, capture.id) else { throw JournalError.duplicate }
+                    try db.execute(sql: "INSERT INTO captures(fingerprint) VALUES (?)", arguments: [capture.id])
+                }
+            }
             let currentSeq = try Int64.fetchOne(
                 db,
                 sql: "SELECT received_seq FROM sync_cursors WHERE origin_id = ?",
@@ -193,7 +197,7 @@ public final class ProbeStore: @unchecked Sendable {
                 arguments: [originId, nextSeq]
             )
 
-            return SyncEvent(
+            let inserted = SyncEvent(
                 eventId: eventId,
                 originId: originId,
                 originSeq: nextSeq,
@@ -204,6 +208,8 @@ public final class ProbeStore: @unchecked Sendable {
                 timezone: timezone,
                 payload: payload
             )
+            try inserted.validateWire()
+            return inserted
         }
     }
 
@@ -222,9 +228,7 @@ public final class ProbeStore: @unchecked Sendable {
             var touchedOrigins = Set<String>()
 
             for event in sorted {
-                if event.parents.contains(event.eventId) || Set(event.parents).count != event.parents.count {
-                    throw ProbeStoreError.invalidParent("self or duplicate parent on \(event.eventId)")
-                }
+                try event.validateWire()
                 let parentsJSON = try Self.encodeJSON(event.parents)
                 let payloadJSON = try Self.encodeJSON(event.payload)
 
@@ -362,11 +366,11 @@ public final class ProbeStore: @unchecked Sendable {
         }
     }
 
-    /// Drains any pending command files dropped by Widget/Intent into the shared container inbox.
-    @discardableResult
-    public func drainInboxCommands() -> Int {
+    #if LIFEOS_FULL_TARGET && canImport(WidgetKit)
+    // Keep processed files until the atomic snapshot acknowledges their IDs.
+    private func consumeInbox() -> [(URL, PendingCommand)] {
         let items = SnapshotStore.drainCommands()
-        var consumed = 0
+        var consumed: [(URL, PendingCommand)] = []
         for (url, cmd) in items {
             do {
                 let payloadObj: [String: JSONValue]
@@ -381,37 +385,121 @@ public final class ProbeStore: @unchecked Sendable {
                     kind: cmd.kind,
                     entityId: cmd.entityId,
                     occurredAt: SyncDateCodec.formatUTCISO8601(date),
+                    timezone: cmd.timezone ?? TimeZone.current.identifier,
                     payload: payloadObj,
                     explicitEventId: "cmd-\(cmd.commandId)"
                 )
-                try? FileManager.default.removeItem(at: url)
-                consumed += 1
+                consumed.append((url, cmd))
             } catch {
                 // Keep unreadable/conflicting file for inspection rather than silently losing data.
             }
         }
         return consumed
     }
+    #endif
 
-    public func latestHeadEventId(forEntity entityId: String) -> String? {
-        (try? dbPool.read { db in
-            let rows = try Row.fetchAll(
-                db,
-                sql: "SELECT event_id, parents FROM events WHERE entity_id = ? ORDER BY origin_seq DESC",
-                arguments: [entityId]
-            )
-            var referenced = Set<String>()
-            var allIds: [String] = []
-            for row in rows {
-                let eid: String = row["event_id"]
-                allIds.append(eid)
-                let pStr: String = row["parents"]
-                if let pArr = try? JSONDecoder().decode([String].self, from: Data(pStr.utf8)) {
-                    referenced.formUnion(pArr)
+    // Only visible children can retire a visible parent. Keep this query identical
+    // for UI, conflict checks, shortcuts, HealthKit and the widget projection.
+    static let headsSQL = """
+        WITH visible AS (
+            SELECT e.* FROM events e
+            JOIN sync_cursors c ON c.origin_id = e.origin_id AND e.origin_seq <= c.received_seq
+            WHERE (?1 IS NULL OR e.entity_id = ?1)
+        ), retired AS (
+            SELECT DISTINCT p.value AS id FROM visible v, json_each(v.parents) p
+        )
+        SELECT * FROM visible WHERE event_id NOT IN (SELECT id FROM retired)
+        ORDER BY CASE WHEN length(occurred_at) = 20
+                  THEN substr(occurred_at, 1, 19) || '.000Z' ELSE occurred_at END DESC, event_id DESC
+    """
+
+    private static func heads(_ db: Database, entity: String? = nil) throws -> [SyncEvent] {
+        try Row.fetchAll(db, sql: headsSQL, arguments: [entity]).map(decodeRow)
+    }
+
+    public func latestHeadEventId(forEntity entityId: String) throws -> String? {
+        try dbPool.read { db in
+            let heads = try Self.heads(db, entity: entityId)
+            guard heads.count <= 1 else { throw JournalError.stale }
+            return heads.first?.eventId
+        }
+    }
+
+    func journal() throws -> Journal {
+        try dbPool.read { db in
+            let data = try Data.fetchAll(db, sql: "SELECT draft FROM captures WHERE draft IS NOT NULL ORDER BY rowid DESC")
+            let drafts = try data.map { try JSONDecoder().decode(CaptureDraft.self, from: $0) }
+            return Journal(heads: try Self.heads(db), drafts: drafts)
+        }
+    }
+
+    func history(entity: String? = nil) throws -> [SyncEvent] {
+        try dbPool.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT e.* FROM events e JOIN sync_cursors c
+                ON e.origin_id = c.origin_id AND e.origin_seq <= c.received_seq
+                WHERE (?1 IS NULL OR e.entity_id = ?1)
+                ORDER BY e.rowid DESC
+                """, arguments: [entity]).map(Self.decodeRow)
+        }
+    }
+
+    func isCaptured(_ id: String) throws -> Bool {
+        try dbPool.read { db in try Self.containsCapture(db, id) }
+    }
+
+    private static func containsCapture(_ db: Database, _ id: String) throws -> Bool {
+        try Int.fetchOne(db, sql: """
+            SELECT 1 FROM captures WHERE fingerprint = ?1
+            UNION ALL SELECT 1 FROM events WHERE json_extract(payload, '$.fingerprint') = ?1 LIMIT 1
+            """, arguments: [id]) != nil
+    }
+
+    func stage(_ draft: CaptureDraft) throws {
+        let data = try JSONEncoder().encode(draft)
+        try dbPool.write { db in
+            guard try !Self.containsCapture(db, draft.id) else { throw JournalError.duplicate }
+            try db.execute(sql: "INSERT INTO captures(fingerprint, draft) VALUES (?, ?)", arguments: [draft.id, data])
+        }
+    }
+
+    func discard(_ draft: CaptureDraft) throws {
+        try dbPool.write { db in
+            try db.execute(sql: "DELETE FROM captures WHERE fingerprint = ? AND draft IS NOT NULL", arguments: [draft.id])
+        }
+    }
+
+    func record(_ fact: Fact, day: String, fields: [String: JSONValue],
+                replacing event: SyncEvent? = nil, capture: CaptureDraft? = nil,
+                daily: Bool = false, time: Date = Date()) throws {
+        guard Day.date(day) != nil else { throw JournalError.invalid }
+        var payload = fields
+        payload["business_date"] = .string(day)
+        let name = fact.rawValue
+        let entity = event?.entityId ?? (daily ? "\(name)-\(day)" : "\(name)-\(UUID().uuidString.lowercased())")
+        var parent = event?.eventId
+        if daily && event == nil {
+            parent = try latestHeadEventId(forEntity: entity)
+            if let parent, let previous = try dbPool.read({ db in try Self.fetchEvent(db, eventId: parent) }) {
+                if previous.payload == payload && previous.fact == fact { return }
+                if fields["source"]?.stringValue == "healthkit",
+                   (previous.fact == .void || previous.payload["source"]?.stringValue == "manual") {
+                    throw JournalError.protectedEntry
                 }
             }
-            return allIds.first(where: { !referenced.contains($0) })
-        }) ?? nil
+        }
+        try appendLocalEvent(kind: name, entityId: entity, parents: parent.map { [$0] } ?? [],
+                             occurredAt: SyncDateCodec.formatUTCISO8601(time),
+                             payload: payload, capture: capture)
+    }
+
+    func resolve(_ selection: SyncEvent, among heads: [SyncEvent]) throws {
+        guard heads.contains(selection), heads.count > 1 else { throw JournalError.stale }
+        var payload = selection.payload
+        payload["resolved_kind"] = .string(selection.effectiveKind)
+        payload["business_date"] = .string(selection.businessDate)
+        try appendLocalEvent(kind: "resolve", entityId: selection.entityId,
+                             parents: heads.map(\.eventId).sorted(), payload: payload)
     }
 
     public func integrityCheck() throws -> String {
@@ -420,126 +508,32 @@ public final class ProbeStore: @unchecked Sendable {
         }
     }
 
-    /// Computes today's summary strictly from active DAG heads (honoring edits, `resolve`,
-    /// conflict isolation, explicit `null` resets, and keeping unlogged metrics as `nil`).
-    public func summarize(limitRecent: Int = 25) throws -> StoredSummary {
-        try dbPool.read { db in
-            let total = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM events") ?? 0
-            let recentRows = try Row.fetchAll(
-                db,
-                sql: """
-                    SELECT event_id, origin_id, origin_seq, entity_id, parents, kind, occurred_at, timezone, payload
-                    FROM events
-                    ORDER BY occurred_at DESC, origin_id ASC, origin_seq DESC
-                    LIMIT ?
-                """,
-                arguments: [limitRecent]
-            )
-            let recent = try recentRows.map(Self.decodeRow)
-
-            let startOfToday = Calendar.current.startOfDay(for: Date())
-            let allRows = try Row.fetchAll(
-                db,
-                sql: """
-                    SELECT e.event_id, e.origin_id, e.origin_seq, e.entity_id, e.parents, e.kind, e.occurred_at, e.timezone, e.payload
-                    FROM events e
-                    INNER JOIN sync_cursors c ON c.origin_id = e.origin_id AND e.origin_seq <= c.received_seq
-                    ORDER BY e.occurred_at ASC, e.origin_id ASC, e.origin_seq ASC
-                """
-            )
-            let contiguousEvents = try allRows.map(Self.decodeRow)
-
-            var eventsByEntity: [String: [SyncEvent]] = [:]
-            var referencedParentsByEntity: [String: Set<String>] = [:]
-
-            for ev in contiguousEvents {
-                eventsByEntity[ev.entityId, default: []].append(ev)
-                for p in ev.parents {
-                    referencedParentsByEntity[ev.entityId, default: []].insert(p)
-                }
-            }
-
-            var smokeCount: Int? = nil
-            var spendCents: Int? = nil
-            var sleepMinutes: Int? = nil
-            var conflicts = 0
-
-            for (entityId, entityEvents) in eventsByEntity {
-                let referenced = referencedParentsByEntity[entityId] ?? []
-                let activeHeads = entityEvents.filter { !referenced.contains($0.eventId) }
-
-                if activeHeads.count > 1 {
-                    // Conflicted entity: never silently pick one by timestamp.
-                    conflicts += 1
-                    continue
-                }
-                guard let head = activeHeads.first else { continue }
-                guard let evDate = SyncDateCodec.parseUTCISO8601(head.occurredAt), evDate >= startOfToday else {
-                    continue
-                }
-
-                let isResolvedOrMatch = head.kind == "resolve"
-                if head.kind == "smoke.add" || (isResolvedOrMatch && entityId.hasPrefix("smoke-")) {
-                    if let c = head.payload["count"]?.intValue {
-                        smokeCount = (smokeCount ?? 0) + c
-                    }
-                } else if head.kind == "expense.add" || (isResolvedOrMatch && entityId.hasPrefix("exp-")) {
-                    if let cents = head.payload["amount_cents"]?.intValue {
-                        spendCents = (spendCents ?? 0) + cents
-                    }
-                } else if head.kind == "sleep.sample" || (isResolvedOrMatch && entityId.hasPrefix("sleep-")) {
-                    // Explicitly overwrite even when `minutes` is `.null` (420 -> null resets to unknown).
-                    if let minutesVal = head.payload["minutes"] {
-                        sleepMinutes = minutesVal.intValue
-                    } else {
-                        sleepMinutes = nil
-                    }
-                }
-            }
-
-            var watermarks: [String: Int64] = [:]
-            let curRows = try Row.fetchAll(db, sql: "SELECT origin_id, received_seq FROM sync_cursors")
-            for row in curRows {
-                watermarks[row["origin_id"]] = row["received_seq"]
-            }
-
-            return StoredSummary(
-                originId: originId,
-                totalEvents: total,
-                todaySmokeCount: smokeCount,
-                todaySpendCents: spendCents,
-                latestSleepMinutes: sleepMinutes,
-                conflictCount: conflicts,
-                watermarks: watermarks,
-                recentEvents: recent
-            )
-        }
-    }
+    #if LIFEOS_FULL_TARGET && canImport(WidgetKit)
+    private let snapshotLock = NSLock()
 
     @discardableResult
-    public func publishWidgetSnapshot(probeToken: String, lastSyncNote: String) -> (AppGroupResolution, String) {
-        let resolution = AppGroupResolver.resolve()
-        do {
-            let summary = try summarize(limitRecent: 5)
-            let snapshot = WidgetSnapshot(
-                updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
-                probeToken: probeToken,
-                totalEvents: summary.totalEvents,
-                todaySmokeCount: summary.todaySmokeCount,
-                todaySpendCents: summary.todaySpendCents,
-                sleepMinutes: summary.latestSleepMinutes,
-                lastSyncNote: lastSyncNote,
-                resolvedGroupId: resolution.groupId
-            )
-            let url = try SnapshotStore.writeSnapshot(snapshot, resolution: resolution)
-            #if LIFEOS_FULL_TARGET
-            WidgetCenter.shared.reloadAllTimelines()
-            #endif
-            return (resolution, "OK -> \(url.lastPathComponent)")
-        } catch {
-            return (resolution, "WARN: \(error.localizedDescription)")
-        }
+    func publishWidgetSnapshot() throws -> Journal {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        let consumed = consumeInbox()
+        let now = Date()
+        let day = Day.key(now)
+        let book = try journal()
+        let hidden = UserDefaults.standard.bool(forKey: "privateMode")
+        let snapshot = WidgetSnapshot(
+            updatedAtMs: Int64(now.timeIntervalSince1970 * 1000),
+            businessDate: day, hidden: hidden,
+            appliedCommands: consumed.map { $0.1.commandId },
+            todaySmokeCount: hidden ? nil : book.value(.smoke, day: day),
+            todaySpendCents: hidden ? nil : book.value(.expense, day: day),
+            sleepMinutes: hidden ? nil : book.value(.sleep, day: day)
+        )
+        _ = try SnapshotStore.writeSnapshot(snapshot)
+        for (url, _) in consumed { try? FileManager.default.removeItem(at: url) }
+        WidgetCenter.shared.reloadAllTimelines()
+        return book
     }
+    #endif
 
     private static func encodeJSON<T: Encodable>(_ value: T) throws -> String {
         let enc = JSONEncoder()
@@ -565,8 +559,8 @@ public final class ProbeStore: @unchecked Sendable {
     private static func decodeRow(_ row: Row) throws -> SyncEvent {
         let parentsStr: String = row["parents"]
         let payloadStr: String = row["payload"]
-        let parents = (try? JSONDecoder().decode([String].self, from: Data(parentsStr.utf8))) ?? []
-        let payload = (try? JSONDecoder().decode([String: JSONValue].self, from: Data(payloadStr.utf8))) ?? [:]
+        let parents = try JSONDecoder().decode([String].self, from: Data(parentsStr.utf8))
+        let payload = try JSONDecoder().decode([String: JSONValue].self, from: Data(payloadStr.utf8))
         return SyncEvent(
             eventId: row["event_id"],
             originId: row["origin_id"],

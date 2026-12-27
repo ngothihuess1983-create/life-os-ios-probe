@@ -1,13 +1,13 @@
 workflows:
   life-os-p0-probe:
-    name: Life OS P0 iOS Probe (Base + Full + Unsigned IPA)
+    name: Life OS P1 iOS (Base + Full + Unsigned IPA)
     instance_type: mac_mini_m2
     max_build_duration: 30
     environment:
       xcode: latest
       vars:
-        MARKETING_VERSION: "0.1.0"
-        BUILD_NUMBER: "1"
+        MARKETING_VERSION: "0.2.0"
+        BUILD_NUMBER: "6"
     cache:
       cache_paths:
         - $CM_BUILD_DIR/.spm
@@ -18,6 +18,8 @@ workflows:
           xcodebuild -version
           brew install xcodegen
           xcodegen --version
+      - name: Check Swift targets, Metal and journal behavior
+        script: bash scripts/apple-check.sh
       - name: Generate Xcode project and resolve GRDB SwiftPM
         script: |
           set -euo pipefail
