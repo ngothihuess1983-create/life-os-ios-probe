@@ -1,0 +1,149 @@
+name: LifeOSProbe
+options:
+  bundleIdPrefix: com.savepoint26
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "27.0"
+  createIntermediateGroups: true
+  defaultConfig: Release
+
+packages:
+  GRDB:
+    url: https://github.com/groue/GRDB.swift
+    exactVersion: 7.10.0
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    GENERATE_INFOPLIST_FILE: NO
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ""
+
+targets:
+  LifeOSBase:
+    type: application
+    platform: iOS
+    sources:
+      - path: src/app
+      - path: src/shared
+      - path: assets/Assets.xcassets
+    settings:
+      base:
+        PRODUCT_NAME: LifeOS
+        PRODUCT_BUNDLE_IDENTIFIER: com.savepoint26.lifeos.probe
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) LIFEOS_BASE_TARGET
+        CODE_SIGN_ENTITLEMENTS: entitlements/LifeOSBase.entitlements
+    info:
+      path: generated/LifeOSBase-Info.plist
+      properties:
+        CFBundleDisplayName: Life OS
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NSLocalNetworkUsageDescription: "Life OS 需要访问家庭局域网以与本机 Windows Hub 双向同步生活记录与实时通知。"
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSExceptionDomains:
+            192.168.31.86:
+              NSExceptionAllowsInsecureHTTPLoads: true
+              NSIncludesSubdomains: false
+            127.0.0.1:
+              NSExceptionAllowsInsecureHTTPLoads: true
+              NSIncludesSubdomains: false
+            localhost:
+              NSExceptionAllowsInsecureHTTPLoads: true
+              NSIncludesSubdomains: false
+    dependencies:
+      - package: GRDB
+        product: GRDB
+
+  LifeOSWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: src/widget
+      - path: src/shared
+    settings:
+      base:
+        PRODUCT_NAME: LifeOSWidget
+        PRODUCT_BUNDLE_IDENTIFIER: com.savepoint26.lifeos.probe.widget
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) LIFEOS_WIDGET_TARGET
+        CODE_SIGN_ENTITLEMENTS: entitlements/LifeOSWidget.entitlements
+        SKIP_INSTALL: YES
+    info:
+      path: generated/LifeOSWidget-Info.plist
+      properties:
+        CFBundleDisplayName: Life OS 状态
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+
+  LifeOSFull:
+    type: application
+    platform: iOS
+    sources:
+      - path: src/app
+      - path: src/shared
+      - path: assets/Assets.xcassets
+    settings:
+      base:
+        PRODUCT_NAME: LifeOS
+        PRODUCT_BUNDLE_IDENTIFIER: com.savepoint26.lifeos.probe
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) LIFEOS_FULL_TARGET
+        CODE_SIGN_ENTITLEMENTS: entitlements/LifeOSFull.entitlements
+    info:
+      path: generated/LifeOSFull-Info.plist
+      properties:
+        CFBundleDisplayName: Life OS
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NSLocalNetworkUsageDescription: "Life OS 需要访问家庭局域网以与本机 Windows Hub 双向同步生活记录与实时通知。"
+        NSHealthShareUsageDescription: "Life OS 仅只读读取你的睡眠样本，用于本地记录作息并在无数据时保持未知状态。"
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSExceptionDomains:
+            192.168.31.86:
+              NSExceptionAllowsInsecureHTTPLoads: true
+              NSIncludesSubdomains: false
+            127.0.0.1:
+              NSExceptionAllowsInsecureHTTPLoads: true
+              NSIncludesSubdomains: false
+            localhost:
+              NSExceptionAllowsInsecureHTTPLoads: true
+              NSIncludesSubdomains: false
+    dependencies:
+      - package: GRDB
+        product: GRDB
+      - sdk: HealthKit.framework
+      - target: LifeOSWidget
+        embed: true
+        codeSign: false
+
+schemes:
+  LifeOSBase:
+    build:
+      targets:
+        LifeOSBase: all
+  LifeOSFull:
+    build:
+      targets:
+        LifeOSFull: all
+        LifeOSWidget: all

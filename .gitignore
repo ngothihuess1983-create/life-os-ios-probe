@@ -1,0 +1,20 @@
+# Xcode & XcodeGen generated files
+*.xcodeproj/
+*.xcworkspace/
+generated/
+DerivedData/
+build/
+.build/
+.spm/
+
+# Build artifacts & local secrets
+dist/
+*.ipa
+*.xcarchive
+*.p12
+*.mobileprovision
+*.sqlite*
+token.txt
+.DS_Store
+__pycache__/
+*.pyc

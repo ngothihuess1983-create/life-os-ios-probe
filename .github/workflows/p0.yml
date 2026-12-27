@@ -1,0 +1,146 @@
+name: Life OS P0 iOS Probe Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Marketing version (e.g. 0.1.0)"
+        required: false
+        default: "0.1.0"
+      build_number:
+        description: "Build number (integer)"
+        required: false
+        default: "1"
+      source_base_url:
+        description: "Direct base URL for AltStore source.json (defaults to GitHub Release download URL)"
+        required: false
+        default: ""
+      publish_release:
+        description: "Create a GitHub Release so AltStore can fetch IPA directly without auth"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-p0-ipa:
+    runs-on: xcode-27
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout sanitized ios repository
+        uses: actions/checkout@v4
+
+      - name: Select latest stable Xcode
+        run: |
+          XCODE=$(ls -d /Applications/Xcode_*.app | grep -v -i beta | sort -V | tail -1)
+          echo "Using $XCODE"
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+
+      - name: Install pinned XcodeGen
+        run: |
+          brew install xcodegen
+          xcodegen --version
+
+      - name: Generate Xcode project from project.yml
+        run: |
+          mkdir -p generated
+          xcodegen generate --spec project.yml
+
+      - name: Cache SwiftPM dependencies
+        uses: actions/cache@v4
+        with:
+          path: .spm
+          key: spm-${{ runner.os }}-${{ hashFiles('project.yml') }}
+          restore-keys: spm-${{ runner.os }}-
+
+      - name: Resolve SwiftPM packages
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project LifeOSProbe.xcodeproj \
+            -scheme LifeOSFull \
+            -clonedSourcePackagesDirPath .spm
+
+      - name: Build LifeOSBase (device arm64, unsigned)
+        run: |
+          xcodebuild build \
+            -project LifeOSProbe.xcodeproj \
+            -scheme LifeOSBase \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/base \
+            -clonedSourcePackagesDirPath .spm \
+            MARKETING_VERSION="${{ inputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ inputs.build_number }}" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build LifeOSFull + LifeOSWidget (device arm64, unsigned)
+        run: |
+          xcodebuild build \
+            -project LifeOSProbe.xcodeproj \
+            -scheme LifeOSFull \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/full \
+            -clonedSourcePackagesDirPath .spm \
+            MARKETING_VERSION="${{ inputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ inputs.build_number }}" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package Base, Full (ad-hoc with entitlements), and raw Unsigned IPAs
+        run: |
+          chmod +x scripts/package.sh
+          mkdir -p dist
+
+          BASE_APP="build/base/Build/Products/Release-iphoneos/LifeOS.app"
+          FULL_APP="build/full/Build/Products/Release-iphoneos/LifeOS.app"
+
+          test -d "$BASE_APP"
+          test -d "$FULL_APP"
+          test -d "$FULL_APP/PlugIns/LifeOSWidget.appex"
+
+          ./scripts/package.sh "$FULL_APP" "dist/LifeOS-unsigned.ipa" unsigned
+          ./scripts/package.sh "$BASE_APP" "dist/LifeOS-base.ipa" adhoc entitlements/LifeOSBase.entitlements
+          ./scripts/package.sh "$FULL_APP" "dist/LifeOS-full.ipa" adhoc entitlements/LifeOSFull.entitlements entitlements/LifeOSWidget.entitlements
+          cp assets/icon.png dist/icon.png
+
+      - name: Generate AltStore Classic source.json
+        run: |
+          TAG="p0-v${{ inputs.version }}-b${{ inputs.build_number }}"
+          BASE_URL="${{ inputs.source_base_url }}"
+          if [ -z "$BASE_URL" ]; then
+            BASE_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}"
+          fi
+          python3 scripts/source.py \
+            --version "${{ inputs.version }}" \
+            --build-version "${{ inputs.build_number }}" \
+            --base-url "$BASE_URL" \
+            --ipa dist/LifeOS-full.ipa \
+            --flavor full \
+            --out dist/source.json
+
+      - name: Upload P0 build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lifeos-p0-v${{ inputs.version }}-b${{ inputs.build_number }}
+          path: dist/
+
+      - name: Publish GitHub Release (optional, for direct AltStore download)
+        if: ${{ inputs.publish_release == true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="p0-v${{ inputs.version }}-b${{ inputs.build_number }}"
+          gh release create "$TAG" dist/* \
+            --title "Life OS P0 Probe ${TAG}" \
+            --notes "Automated P0 Probe build (LifeOS-base.ipa, LifeOS-full.ipa, LifeOS-unsigned.ipa, source.json)." \
+            || gh release upload "$TAG" dist/* --clobber
