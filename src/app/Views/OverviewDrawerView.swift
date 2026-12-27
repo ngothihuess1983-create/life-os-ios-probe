@@ -8,39 +8,48 @@ enum OverviewFocus: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// Interactive 3-ticket tactile fan with live peeking back cards, horizontal swipe flip, and honest `—` unlogged days.
+/// Interactive 3-ticket tactile fan with live peeking back cards, `@GestureState` horizontal swipe, and honest `—` unlogged days.
 struct OverviewTicketFan: View {
     let date: Date
     let snapshot: LedgerSnapshot
     @Binding var focus: OverviewFocus
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduce
     @State private var fanned = false
-    @State private var dragX: CGFloat = 0
+    @GestureState private var dragX: CGFloat = 0
 
     private var dayKey: String { Day.key(date) }
     private var monthPrefix: String { LedgerFormat.monthPrefix(of: date) }
 
-    private var dayTotals: LedgerTotals? {
-        let items = snapshot.entries.filter { !$0.voided && $0.businessDate == dayKey }
-        return try? LedgerEngine.totals(items)
+    private var dayEntries: [LedgerEntry] {
+        snapshot.entries.filter { !$0.voided && $0.businessDate == dayKey }
     }
 
-    private var monthTotals: LedgerTotals? {
-        let items = snapshot.entries.filter { !$0.voided && $0.businessDate.hasPrefix(monthPrefix) }
-        return try? LedgerEngine.totals(items)
+    private var monthEntries: [LedgerEntry] {
+        snapshot.entries.filter { !$0.voided && $0.businessDate.hasPrefix(monthPrefix) }
     }
+
+    private var dayTotals: LedgerTotals? { try? LedgerEngine.totals(dayEntries) }
+    private var monthTotals: LedgerTotals? { try? LedgerEngine.totals(monthEntries) }
+
+    private var hasDayExpense: Bool { dayEntries.contains { $0.type == .expense } }
+    private var hasMonthExpense: Bool { monthEntries.contains { $0.type == .expense } }
+    private var hasMonthIncome: Bool { monthEntries.contains { $0.type == .income } }
 
     private func metric(for mode: OverviewFocus) -> (value: String, icon: String, tint: Color, seal: String, foot: String) {
         switch mode {
         case .dayExpense:
+            let val = hasDayExpense ? LedgerFormat.money(dayTotals?.expenseCents) : "—"
             let foot = dayTotals.map { "\(dayKey) · \($0.count) 笔收支" } ?? "\(dayKey) · 暂无收支"
-            return (LedgerFormat.money(dayTotals?.expenseCents), "yensign", Ink.peach, "日支", foot)
+            return (val, "yensign", Ink.peach, "日支", foot)
         case .monthExpense:
+            let val = hasMonthExpense ? LedgerFormat.money(monthTotals?.expenseCents) : "—"
             let foot = monthTotals.map { "\(monthPrefix) · 共 \($0.count) 笔收支" } ?? "\(monthPrefix) · 暂无收支"
-            return (LedgerFormat.money(monthTotals?.expenseCents), "yensign", Ink.peach, "月支", foot)
+            return (val, "yensign", Ink.peach, "月支", foot)
         case .monthIncome:
+            let val = hasMonthIncome ? LedgerFormat.money(monthTotals?.incomeCents) : "—"
             let foot = monthTotals.map { "\(monthPrefix) · 共 \($0.count) 笔收支" } ?? "\(monthPrefix) · 暂无收支"
-            return (LedgerFormat.money(monthTotals?.incomeCents), "arrow.down.left", Ink.leaf, "收入", foot)
+            return (val, "arrow.down.left", Ink.leaf, "收入", foot)
         case .monthNet:
             let foot = monthTotals.map { "\(monthPrefix) · 净流入流出" } ?? "\(monthPrefix) · 暂无收支"
             return (LedgerFormat.money(monthTotals?.netCents, signed: true), "scale.3d", Ink.blue, "结余", foot)
@@ -56,7 +65,6 @@ struct OverviewTicketFan: View {
     private func shiftFocus(_ delta: Int) {
         withAnimation(reduce ? nil : .spring(duration: 0.36, bounce: 0.2)) {
             focus = neighbor(delta)
-            dragX = 0
         }
     }
 
@@ -69,26 +77,23 @@ struct OverviewTicketFan: View {
 
         VStack(spacing: 14) {
             GeometryReader { geo in
-                let fanShift = min(22, max(12, geo.size.width * 0.055))
-                let sideInset = min(34, max(22, geo.size.width * 0.085))
-                let cardWidth = max(210, geo.size.width - sideInset * 2)
+                let fanShift = min(18, max(10, geo.size.width * 0.045))
+                let sideInset = max(34, geo.size.width * 0.095)
+                let cardWidth = max(204, geo.size.width - sideInset * 2)
 
                 ZStack {
-                    // Back-left peeking ticket with live header & figure
                     BackFanTicket(title: leftFocus.rawValue, value: leftData.value, tint: leftData.tint)
-                        .frame(width: cardWidth, height: 244)
-                        .rotationEffect(.degrees(fanned ? -10 : 0), anchor: .bottom)
+                        .frame(width: cardWidth, height: 242)
+                        .rotationEffect(.degrees(fanned ? -7 : 0), anchor: .bottom)
                         .offset(x: (fanned ? -fanShift : 0) + dragX * 0.22, y: 10)
                         .onTapGesture { shiftFocus(-1) }
 
-                    // Back-right peeking ticket with live header & figure
                     BackFanTicket(title: rightFocus.rawValue, value: rightData.value, tint: rightData.tint)
-                        .frame(width: cardWidth, height: 244)
-                        .rotationEffect(.degrees(fanned ? 10 : 0), anchor: .bottom)
+                        .frame(width: cardWidth, height: 242)
+                        .rotationEffect(.degrees(fanned ? 7 : 0), anchor: .bottom)
                         .offset(x: (fanned ? fanShift : 0) + dragX * 0.22, y: 10)
                         .onTapGesture { shiftFocus(1) }
 
-                    // Active foreground ticket
                     TicketFace(
                         title: focus.rawValue,
                         icon: frontData.icon,
@@ -102,32 +107,29 @@ struct OverviewTicketFan: View {
                             .font(.caption2.bold()).tracking(1.2)
                             .padding(.horizontal, 7).padding(.vertical, 4)
                             .overlay(RoundedRectangle(cornerRadius: 4).stroke(lineWidth: 1.4))
-                            .foregroundStyle(focus == .monthIncome ? PaperPalette.sageInk : Ink.seal)
+                            .foregroundStyle(focus == .monthIncome ? PaperPalette.sageInk(scheme) : PaperPalette.accent(scheme))
                             .rotationEffect(.degrees(11))
                             .padding(18)
                             .accessibilityHidden(true)
                     }
                     .offset(x: dragX)
-                    .rotationEffect(.degrees(Double(dragX) * 0.035), anchor: .bottom)
+                    .rotationEffect(.degrees(Double(dragX) * 0.03), anchor: .bottom)
                     .onTapGesture { shiftFocus(1) }
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 22)
-                            .onChanged { value in
+                            .updating($dragX) { value, state, _ in
                                 if abs(value.translation.width) > abs(value.translation.height) * 1.4 {
-                                    dragX = max(-72, min(72, value.translation.width * 0.65))
+                                    state = max(-68, min(68, value.translation.width * 0.65))
                                 }
                             }
                             .onEnded { value in
                                 if abs(value.translation.width) > abs(value.translation.height) * 1.2 {
                                     if value.translation.width < -42 {
                                         shiftFocus(1)
-                                        return
                                     } else if value.translation.width > 42 {
                                         shiftFocus(-1)
-                                        return
                                     }
                                 }
-                                withAnimation(reduce ? nil : .spring(duration: 0.3, bounce: 0.2)) { dragX = 0 }
                             }
                     )
                 }
@@ -139,17 +141,19 @@ struct OverviewTicketFan: View {
             }
             .sensoryFeedback(.selection, trigger: focus)
 
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 ForEach(OverviewFocus.allCases) { item in
                     Button {
                         withAnimation(reduce ? nil : .spring(duration: 0.32, bounce: 0.18)) { focus = item }
                     } label: {
                         Text(item.rawValue)
                             .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
+                            .padding(.horizontal, 9)
                             .padding(.vertical, 6)
-                            .background(item == focus ? PaperPalette.vermilion.opacity(0.16) : .clear, in: Capsule())
-                            .foregroundStyle(item == focus ? PaperPalette.vermilion : .secondary)
+                            .background(item == focus ? PaperPalette.accent(scheme).opacity(0.16) : .clear, in: Capsule())
+                            .foregroundStyle(item == focus ? PaperPalette.accent(scheme) : .secondary)
                     }
                     .buttonStyle(.plain)
                 }
@@ -172,6 +176,7 @@ private struct BackFanTicket: View {
                 Text(title)
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Spacer()
                 Text(value)
                     .font(.caption2.weight(.bold).monospacedDigit())
@@ -202,6 +207,7 @@ private struct DayEntryGroup: Identifiable {
 /// Expandable physical paper drawer: day-grouped notched receipt stubs + deduplicated upcoming recurring expenses & income.
 struct OverviewDrawerView: View {
     let date: Date
+    let todayKey: String
     let snapshot: LedgerSnapshot
     let onEditEntry: (LedgerEntry, String?) -> Void
     let onAddEntry: () -> Void
@@ -235,8 +241,18 @@ struct OverviewDrawerView: View {
         filteredEntries.filter { $0.businessDate == dayKey }
     }
 
+    /// When viewing today, also surface settled future-due bills in the same month so they never vanish after 1-tap settle.
     private var visibleEntries: [LedgerEntry] {
-        let base = selectedDayEntries.isEmpty ? filteredEntries : selectedDayEntries
+        let base: [LedgerEntry]
+        if selectedDayEntries.isEmpty {
+            base = filteredEntries
+        } else if dayKey == todayKey {
+            let monthPref = String(todayKey.prefix(7))
+            let futureSameMonth = filteredEntries.filter { $0.businessDate > todayKey && $0.businessDate.hasPrefix(monthPref) }
+            base = futureSameMonth + selectedDayEntries
+        } else {
+            base = selectedDayEntries
+        }
         return Array(base.prefix(expanded ? 24 : 4))
     }
 
@@ -248,42 +264,55 @@ struct OverviewDrawerView: View {
         }
     }
 
-    /// Full remaining month due occurrences (expenses + income) for accurate remaining-month totals.
-    private var monthDueAll: [LedgerDue] {
-        let monthEnd = LedgerFormat.monthEndKey(for: date)
-        guard dayKey <= monthEnd else { return [] }
-        return (try? LedgerEngine.due(snapshot, from: dayKey, through: monthEnd)) ?? []
+    /// Always anchor 「本月待办周期」 to `todayKey` so past-date browsing never mislabels old bills as upcoming.
+    private var currentMonthEndKey: String {
+        LedgerFormat.monthEndKey(for: Day.date(todayKey) ?? Date())
     }
 
-    /// Deduplicated next upcoming occurrence per rule (Cungen 0.8.5 overview clarity).
+    private var monthDueAll: [LedgerDue] {
+        let end = currentMonthEndKey
+        guard todayKey <= end else { return [] }
+        return (try? LedgerEngine.due(snapshot, from: todayKey, through: end)) ?? []
+    }
+
     private var dedupedDue: [LedgerDue] {
         var seen = Set<String>()
         var out: [LedgerDue] = []
         for item in monthDueAll {
-            if seen.insert(item.rule.id).inserted {
-                out.append(item)
-            }
+            if seen.insert(item.rule.id).inserted { out.append(item) }
         }
         return out
     }
 
-    private var remainingExpenseSummary: (cnyCents: Int64?, unquotedCount: Int) {
+    private var remainingExpenseSummary: (cnyCents: Int64?, quotedCount: Int, unquotedCount: Int, overflowed: Bool) {
         var total: Int64 = 0
+        var quoted = 0
         var missing = 0
         var overflowed = false
         for item in monthDueAll where item.rule.direction == .expense {
             if item.rule.currency == .CNY {
+                quoted += 1
                 if let next = LedgerFormat.safeAdd(total, item.rule.amountCents) { total = next }
                 else { overflowed = true }
-            } else if let rate = try? LedgerEngine.quote(item.rule.currency, in: snapshot),
-                      let cny = try? LedgerEngine.convert(item.rule.amountCents, from: rate) {
-                if let next = LedgerFormat.safeAdd(total, cny) { total = next }
-                else { overflowed = true }
             } else {
-                missing += 1
+                do {
+                    let rate = try LedgerEngine.quote(item.rule.currency, in: snapshot)
+                    do {
+                        let cny = try LedgerEngine.convert(item.rule.amountCents, from: rate)
+                        quoted += 1
+                        if let next = LedgerFormat.safeAdd(total, cny) { total = next }
+                        else { overflowed = true }
+                    } catch {
+                        overflowed = true
+                    }
+                } catch {
+                    missing += 1
+                }
             }
         }
-        return (overflowed ? nil : total, missing)
+        if overflowed { return (nil, quoted, missing, true) }
+        if quoted == 0 { return (nil, 0, missing, false) }
+        return (total, quoted, missing, false)
     }
 
     var body: some View {
@@ -323,11 +352,11 @@ struct OverviewDrawerView: View {
                                 .padding(.vertical, 6)
                                 .background(
                                     item == filter
-                                        ? PaperPalette.vermilion.opacity(0.16)
+                                        ? PaperPalette.accent(scheme).opacity(0.16)
                                         : PaperPalette.cardSurface(scheme),
                                     in: Capsule()
                                 )
-                                .foregroundStyle(item == filter ? PaperPalette.vermilion : .secondary)
+                                .foregroundStyle(item == filter ? PaperPalette.accent(scheme) : .secondary)
                         }
                         .buttonStyle(.plain)
                     }
@@ -336,7 +365,7 @@ struct OverviewDrawerView: View {
 
             if groupedEntries.isEmpty {
                 VStack(spacing: 10) {
-                    Text(snapshot.accounts.isEmpty ? "先去钱包建个账户，就能开始出票根啦" : "这一页还没有票根")
+                    Text(snapshot.accounts.filter { !$0.archived }.isEmpty ? "先去钱包建个账户，就能开始出票根啦" : "这一筛选下还没有票根")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Button("记第一笔", systemImage: "plus") { onAddEntry() }
@@ -349,14 +378,18 @@ struct OverviewDrawerView: View {
             } else {
                 VStack(alignment: .leading, spacing: 14) {
                     if selectedDayEntries.isEmpty {
+                        let scopeLabel = filter == .all ? "记账" : "「\(filter.rawValue)」"
                         HStack {
-                            Text("\(LedgerFormat.shortDateLabel(dayKey)) 暂无记账 · 以下展示近期票根")
+                            Text("\(LedgerFormat.shortDateLabel(dayKey)) 暂无\(scopeLabel) · 以下展示近期票根")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                             Spacer()
                             Button("补记当天") { onAddEntry() }
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(PaperPalette.vermilion)
+                                .foregroundStyle(PaperPalette.accent(scheme))
+                                .layoutPriority(1)
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 9)
@@ -365,7 +398,7 @@ struct OverviewDrawerView: View {
                     ForEach(groupedEntries) { group in
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
-                                Text(group.dayKey)
+                                Text(group.dayKey > todayKey ? "\(group.dayKey) · 提前入账" : group.dayKey)
                                     .font(.caption.weight(.bold).monospacedDigit())
                                     .foregroundStyle(.secondary)
                                 Spacer()
@@ -373,11 +406,11 @@ struct OverviewDrawerView: View {
                                     HStack(spacing: 10) {
                                         if t.expenseCents > 0 {
                                             Text("支 \(LedgerFormat.money(t.expenseCents))")
-                                                .foregroundStyle(PaperPalette.vermilion)
+                                                .foregroundStyle(PaperPalette.accent(scheme))
                                         }
                                         if t.incomeCents > 0 {
                                             Text("收 \(LedgerFormat.money(t.incomeCents))")
-                                                .foregroundStyle(PaperPalette.sageInk)
+                                                .foregroundStyle(PaperPalette.sageInk(scheme))
                                         }
                                     }
                                     .font(.caption2.weight(.semibold).monospacedDigit())
@@ -404,27 +437,34 @@ struct OverviewDrawerView: View {
                 }
             }
 
-            // Upcoming recurring bills & income section (deduplicated per rule, full-month expense sum)
+            // Upcoming recurring bills & income section (anchored to today, deduplicated per rule)
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Label("本月待办周期", systemImage: "calendar.badge.clock")
                         .font(.subheadline.weight(.bold))
                     let summary = remainingExpenseSummary
                     if monthDueAll.contains(where: { $0.rule.direction == .expense }) {
-                        if let cny = summary.cnyCents {
-                            Text(summary.unquotedCount > 0 ? "待扣约 \(LedgerFormat.money(cny))+" : "待扣 \(LedgerFormat.money(cny))")
-                                .font(.caption.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(PaperPalette.vermilion)
-                        } else {
+                        if summary.overflowed {
                             Text("待扣超范围")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(PaperPalette.vermilion)
+                                .foregroundStyle(PaperPalette.accent(scheme))
+                        } else if let cny = summary.cnyCents {
+                            Text(summary.unquotedCount > 0 ? "待扣约 \(LedgerFormat.money(cny))+" : "待扣 \(LedgerFormat.money(cny))")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .foregroundStyle(PaperPalette.accent(scheme))
+                        } else {
+                            Text("待设汇率")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(PaperPalette.accent(scheme))
                         }
                     }
                     Spacer()
                     Button("管理周期") { onOpenRecurring() }
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(PaperPalette.vermilion)
+                        .foregroundStyle(PaperPalette.accent(scheme))
+                        .layoutPriority(1)
                 }
 
                 if dedupedDue.isEmpty {
@@ -438,28 +478,31 @@ struct OverviewDrawerView: View {
                     .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 } else {
                     ForEach(dedupedDue.prefix(expanded ? 8 : 2)) { due in
-                        let offset = LedgerFormat.daysBetween(dayKey, due.date) ?? 0
+                        let offset = LedgerFormat.daysBetween(todayKey, due.date) ?? 0
                         let isIncome = due.rule.direction == .income
-                        let badgeColor = isIncome ? PaperPalette.sageInk : PaperPalette.vermilion
+                        let badgeColor = isIncome ? PaperPalette.sageInk(scheme) : PaperPalette.accent(scheme)
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 6) {
-                                    Text(due.rule.title).font(.subheadline.weight(.semibold))
+                                    Text(due.rule.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                                     Text(isIncome ? "待入" : (offset == 0 ? "今天到期" : "\(offset) 天后"))
                                         .font(.caption2.weight(.bold))
                                         .padding(.horizontal, 6).padding(.vertical, 2)
                                         .background(badgeColor.opacity(0.14), in: Capsule())
                                         .foregroundStyle(badgeColor)
+                                        .layoutPriority(1)
                                 }
                                 Text("\(LedgerFormat.shortDateLabel(due.date)) · \(accountById[due.rule.accountId]?.name ?? "账户") · \(LedgerFormat.cadenceLabel(due.rule.cadence))")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
                             Spacer()
                             VStack(alignment: .trailing, spacing: 5) {
                                 Text(LedgerFormat.money(due.rule.amountCents, currency: due.rule.currency))
                                     .font(.subheadline.weight(.bold)).monospacedDigit()
-                                    .foregroundStyle(isIncome ? PaperPalette.sageInk : Color.primary)
+                                    .lineLimit(1).minimumScaleFactor(0.8)
+                                    .foregroundStyle(isIncome ? PaperPalette.sageInk(scheme) : Color.primary)
                                 HStack(spacing: 8) {
                                     Button("入账") { onSettleDue(due, snapshot) }
                                         .font(.caption2.weight(.bold))
@@ -471,6 +514,7 @@ struct OverviewDrawerView: View {
                                         .foregroundStyle(.secondary)
                                 }
                             }
+                            .layoutPriority(1)
                         }
                         .padding(12)
                         .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))

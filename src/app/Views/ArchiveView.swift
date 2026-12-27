@@ -6,13 +6,19 @@ private struct MonthWallGroup: Identifiable {
     var id: String { monthKey }
 }
 
-/// Tab 3 (`存档`): Light RPG Save-Point Card Stack (switchable title + never-decreasing Order/Build/Curiosity bars)
+/// Tab 3 (`存档`): Light RPG Save-Point Card Stack (switchable title + truly monotonic never-decreasing Order/Build/Curiosity bars)
 /// + Monthly Milestone Wall (life stamps + PC-Agent pushed milestones) + Conflicts / Drafts / Hub Data Center.
 struct ArchiveView: View {
     @EnvironmentObject private var model: LifeModel
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduce
     @State private var frontCardIndex = 0
+
+    // Monotonic high-water floors ensure sync conflicts, edits, or voiding a typo can NEVER reduce attributes or level.
+    @AppStorage("archive.floor.order") private var floorOrder = 0
+    @AppStorage("archive.floor.build") private var floorBuild = 0
+    @AppStorage("archive.floor.curiosity") private var floorCuriosity = 0
+    @AppStorage("archive.floor.level") private var floorLevel = 1
 
     private var profileEvent: SyncEvent? {
         model.journal.records.first { $0.fact == .profile }
@@ -32,14 +38,13 @@ struct ArchiveView: View {
         String(model.today.prefix(7))
     }
 
-    /// Never-decreasing attribute scores derived strictly from cumulative recorded facts (missing days never subtract).
-    private var attributes: (order: Int, build: Int, curiosity: Int, level: Int) {
+    private var rawAttributes: (order: Int, build: Int, curiosity: Int, level: Int) {
         var recordedDays = Set<String>()
         var buildPoints = 0
         var curiosityPoints = 0
         var distinctTags = Set<String>()
 
-        for ev in model.journal.records {
+        for ev in model.journal.records where ev.fact != .profile {
             if !ev.businessDate.isEmpty { recordedDays.insert(ev.businessDate) }
             if ev.fact == .milestone {
                 buildPoints += 3
@@ -59,12 +64,21 @@ struct ArchiveView: View {
             if !entry.category.isEmpty { distinctCategories.insert(entry.category) }
         }
 
-        let order = recordedDays.count
-        let build = buildPoints
-        let curiosity = curiosityPoints + distinctTags.count + distinctCategories.count
-        let explicitLevel = profileEvent?.payload["level"]?.intValue
+        let order = max(floorOrder, recordedDays.count)
+        let build = max(floorBuild, buildPoints)
+        let curiosity = max(floorCuriosity, curiosityPoints + distinctTags.count + distinctCategories.count)
+        let explicitLevel = profileEvent?.payload["level"]?.intValue ?? 1
         let computedLevel = max(1, 1 + (order + build + curiosity) / 10)
-        return (order, build, curiosity, explicitLevel ?? computedLevel)
+        let level = max(floorLevel, explicitLevel, computedLevel)
+        return (order, build, curiosity, level)
+    }
+
+    private func latchMonotonicFloors() {
+        let current = rawAttributes
+        if current.order > floorOrder { floorOrder = current.order }
+        if current.build > floorBuild { floorBuild = current.build }
+        if current.curiosity > floorCuriosity { floorCuriosity = current.curiosity }
+        if current.level > floorLevel { floorLevel = current.level }
     }
 
     private var milestoneEvents: [SyncEvent] {
@@ -124,10 +138,13 @@ struct ArchiveView: View {
                 }
             }
         }
+        .onAppear { latchMonotonicFloors() }
+        .onChange(of: model.journal.records.count) { _, _ in latchMonotonicFloors() }
+        .onChange(of: model.ledger.entries.count) { _, _ in latchMonotonicFloors() }
     }
 
     private var savePointCardStack: some View {
-        let stats = attributes
+        let stats = rawAttributes
         let cards = [0, 1]
         let ordered = cards.filter { $0 != frontCardIndex } + [frontCardIndex]
 
@@ -157,7 +174,7 @@ struct ArchiveView: View {
 
     private func characterSaveCard(stats: (order: Int, build: Int, curiosity: Int, level: Int), isFront: Bool) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top) {
+            HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("SAVE POINT · LV.\(stats.level)")
                         .font(.caption2.weight(.bold).monospacedDigit())
@@ -166,15 +183,19 @@ struct ArchiveView: View {
                     HStack(spacing: 8) {
                         Text(displayName)
                             .font(.title2.bold())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
                             .foregroundStyle(.white)
                         Text(displayTitle)
                             .font(.caption.weight(.bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                             .padding(.horizontal, 8).padding(.vertical, 3)
-                            .background(PaperPalette.vermilion.opacity(0.85), in: Capsule())
+                            .background(PaperPalette.vermilion.opacity(0.88), in: Capsule())
                             .foregroundStyle(.white)
                     }
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 Button {
                     model.editor = EditorRoute(fact: .profile, date: Date(), event: profileEvent)
                 } label: {
@@ -185,11 +206,12 @@ struct ArchiveView: View {
                         .foregroundStyle(.white)
                 }
                 .buttonStyle(.plain)
+                .layoutPriority(1)
             }
 
             VStack(spacing: 9) {
                 attributeBar("有序", value: stats.order, color: Ink.blue)
-                attributeBar("建造", value: stats.build, color: PaperPalette.vermilion)
+                attributeBar("建造", value: stats.build, color: PaperPalette.vermilionDark)
                 attributeBar("好奇", value: stats.curiosity, color: Ink.leaf)
             }
 
@@ -221,33 +243,36 @@ struct ArchiveView: View {
             HStack {
                 Text("\(currentMonthPrefix) 战绩摘要")
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(PaperPalette.vermilion)
+                    .foregroundStyle(PaperPalette.accent(scheme))
                 Spacer()
                 Text("点卡片切回角色卡")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
 
-            HStack(spacing: 14) {
+            HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("本月足迹").font(.caption2).foregroundStyle(.secondary)
                     Text("\(thisMonthCount)")
-                        .font(.system(size: 34, weight: .heavy, design: .rounded))
+                        .font(.system(size: 32, weight: .heavy, design: .rounded))
                         .monospacedDigit()
+                        .lineLimit(1).minimumScaleFactor(0.65)
                 }
                 Spacer()
                 VStack(alignment: .leading, spacing: 3) {
                     Text("累计记录日").font(.caption2).foregroundStyle(.secondary)
                     Text("\(stats.order)")
-                        .font(.system(size: 34, weight: .heavy, design: .rounded))
+                        .font(.system(size: 32, weight: .heavy, design: .rounded))
                         .monospacedDigit()
+                        .lineLimit(1).minimumScaleFactor(0.65)
                 }
                 Spacer()
                 VStack(alignment: .leading, spacing: 3) {
                     Text("总账单票根").font(.caption2).foregroundStyle(.secondary)
                     Text("\(model.ledger.entries.filter { !$0.voided }.count)")
-                        .font(.system(size: 34, weight: .heavy, design: .rounded))
+                        .font(.system(size: 32, weight: .heavy, design: .rounded))
                         .monospacedDigit()
+                        .lineLimit(1).minimumScaleFactor(0.65)
                 }
             }
 
@@ -256,6 +281,7 @@ struct ArchiveView: View {
             Text("生活印记与电脑端推送的里程碑都会沉淀在这里，随时翻看你走过的路。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .lineLimit(2)
         }
         .padding(20)
         .frame(height: 214)
@@ -286,7 +312,7 @@ struct ArchiveView: View {
             Text("\(value)/\(target)")
                 .font(.caption2.weight(.bold).monospacedDigit())
                 .foregroundStyle(.white.opacity(0.86))
-                .frame(width: 48, alignment: .trailing)
+                .frame(width: 52, alignment: .trailing)
         }
     }
 
@@ -297,7 +323,7 @@ struct ArchiveView: View {
             } label: {
                 HStack(spacing: 10) {
                     Image(systemName: "books.vertical.fill")
-                        .foregroundStyle(PaperPalette.vermilion)
+                        .foregroundStyle(PaperPalette.accent(scheme))
                     VStack(alignment: .leading, spacing: 2) {
                         Text("全部档案、待核对与版本历史")
                             .font(.subheadline.weight(.semibold))
@@ -310,7 +336,7 @@ struct ArchiveView: View {
                         Text("\(pendingAttentionCount) 待处理")
                             .font(.caption2.weight(.bold))
                             .padding(.horizontal, 8).padding(.vertical, 3)
-                            .background(PaperPalette.vermilion, in: Capsule())
+                            .background(PaperPalette.accent(scheme), in: Capsule())
                             .foregroundStyle(.white)
                     }
                     Image(systemName: "chevron.right")
@@ -358,12 +384,13 @@ struct ArchiveView: View {
                         ForEach(group.events) { ev in
                             let isMilestone = ev.fact == .milestone
                             let isPC = ev.originId != model.db.originId
-                            let badgeColor = isMilestone ? PaperPalette.vermilion : PaperPalette.blueInk
+                            let badgeColor = isMilestone ? PaperPalette.accent(scheme) : PaperPalette.blueInk(scheme)
                             Button {
                                 if let fact = ev.fact {
+                                    let clampedDate = min(Day.date(ev.businessDate) ?? Date(), Date())
                                     model.editor = EditorRoute(
                                         fact: fact,
-                                        date: Day.date(ev.businessDate) ?? Date(),
+                                        date: clampedDate,
                                         event: ev
                                     )
                                 }
@@ -371,7 +398,7 @@ struct ArchiveView: View {
                                 HStack(spacing: 12) {
                                     ZStack {
                                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(badgeColor.opacity(0.14))
+                                            .fill(badgeColor.opacity(0.16))
                                             .frame(width: 36, height: 36)
                                         Image(systemName: isMilestone ? "flag.fill" : "seal.fill")
                                             .font(.subheadline)
@@ -389,9 +416,10 @@ struct ArchiveView: View {
                                     Text(isPC ? "电脑推送" : (isMilestone ? "里程碑" : "印记"))
                                         .font(.system(size: 10, weight: .bold, design: .rounded))
                                         .padding(.horizontal, 6).padding(.vertical, 2)
-                                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(badgeColor.opacity(0.8), lineWidth: 1))
+                                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(badgeColor.opacity(0.82), lineWidth: 1))
                                         .foregroundStyle(badgeColor)
                                         .rotationEffect(.degrees(-6))
+                                        .layoutPriority(1)
                                 }
                                 .padding(12)
                                 .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))

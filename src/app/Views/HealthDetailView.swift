@@ -94,19 +94,27 @@ struct HealthDetailView: View {
     }
 
     private var sleepCard: some View {
-        let hasStages = (deepMin ?? 0) + (coreMin ?? 0) + (remMin ?? 0) + (awakeMin ?? 0) > 0
+        let stages: [(String, Int, Color)] = [
+            ("深睡", deepMin ?? 0, Color(red: 0.25, green: 0.38, blue: 0.74)),
+            ("核心", coreMin ?? 0, Ink.blue),
+            ("REM", remMin ?? 0, Color(red: 0.25, green: 0.66, blue: 0.68)),
+            ("清醒", awakeMin ?? 0, Ink.peach)
+        ]
+        let nonZero = stages.filter { $0.1 > 0 }
+        let total = max(1, nonZero.reduce(0) { $0 + $1.1 })
+
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Label("睡眠总览", systemImage: "moon.stars.fill")
                     .font(.subheadline.weight(.bold))
-                    .foregroundStyle(PaperPalette.blueInk)
+                    .foregroundStyle(PaperPalette.blueInk(scheme))
                 Spacer()
                 if let src = sleepEvent?.payload["source"]?.stringValue {
                     Text(src == "healthkit" ? "Apple 健康" : (src == "manual" ? "手工修订（受保护）" : src))
                         .font(.caption2.weight(.bold))
                         .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(PaperPalette.blueInk.opacity(0.12), in: Capsule())
-                        .foregroundStyle(PaperPalette.blueInk)
+                        .background(PaperPalette.blueInk(scheme).opacity(0.14), in: Capsule())
+                        .foregroundStyle(PaperPalette.blueInk(scheme))
                 }
             }
 
@@ -114,6 +122,8 @@ struct HealthDetailView: View {
                 Text(StatusFormat.duration(sleepMinutes))
                     .font(.system(size: 36, weight: .heavy, design: .rounded))
                     .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
                 Spacer()
                 if let bed = bedtime, let wake = wakeTime {
                     Text("\(bed) → \(wake)")
@@ -122,44 +132,26 @@ struct HealthDetailView: View {
                 }
             }
 
-            if hasStages {
-                let d = deepMin ?? 0
-                let c = coreMin ?? 0
-                let r = remMin ?? 0
-                let a = awakeMin ?? 0
-                let total = max(1, d + c + r + a)
+            if !nonZero.isEmpty {
                 GeometryReader { geo in
+                    let gapTotal = CGFloat(max(0, nonZero.count - 1)) * 2
+                    let usableW = max(1, geo.size.width - gapTotal)
                     HStack(spacing: 2) {
-                        if d > 0 {
+                        ForEach(nonZero, id: \.0) { seg in
                             RoundedRectangle(cornerRadius: 4)
-                                .fill(Color(red: 0.20, green: 0.30, blue: 0.62))
-                                .frame(width: geo.size.width * CGFloat(d) / CGFloat(total))
-                        }
-                        if c > 0 {
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(Ink.blue)
-                                .frame(width: geo.size.width * CGFloat(c) / CGFloat(total))
-                        }
-                        if r > 0 {
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(Color(red: 0.25, green: 0.64, blue: 0.66))
-                                .frame(width: geo.size.width * CGFloat(r) / CGFloat(total))
-                        }
-                        if a > 0 {
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(Ink.peach)
-                                .frame(width: geo.size.width * CGFloat(a) / CGFloat(total))
+                                .fill(seg.2)
+                                .frame(width: max(4, usableW * CGFloat(seg.1) / CGFloat(total)))
                         }
                     }
                 }
                 .frame(height: 14)
 
                 HStack {
-                    stageLegend("深睡", deepMin, Color(red: 0.20, green: 0.30, blue: 0.62))
+                    stageLegend("深睡", deepMin, Color(red: 0.25, green: 0.38, blue: 0.74))
                     Spacer()
                     stageLegend("核心", coreMin, Ink.blue)
                     Spacer()
-                    stageLegend("REM", remMin, Color(red: 0.25, green: 0.64, blue: 0.66))
+                    stageLegend("REM", remMin, Color(red: 0.25, green: 0.66, blue: 0.68))
                     Spacer()
                     stageLegend("清醒", awakeMin, Ink.peach)
                 }
@@ -185,21 +177,30 @@ struct HealthDetailView: View {
     }
 
     private var activityGrid: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let heartText: String = {
+            switch (restingHR, latestHR) {
+            case let (r?, l?): return "\(r) / \(l)"
+            case let (r?, nil): return "静息 \(r)"
+            case let (nil, l?): return "最近 \(l)"
+            default: return "未知"
+            }
+        }()
+        let heartUnit: String = (restingHR != nil && latestHR != nil) ? "静/近" : ((restingHR != nil || latestHR != nil) ? "bpm" : "")
+
+        return VStack(alignment: .leading, spacing: 10) {
             Text("活动与体征")
                 .font(.subheadline.weight(.bold))
                 .padding(.horizontal, 4)
 
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                vitalTile("步数", steps.map { "\($0)" } ?? "未知", "步", "figure.walk", PaperPalette.sageInk)
-                vitalTile("活动能量", activeKcal.map { "\($0)" } ?? "未知", "千卡", "flame.fill", PaperPalette.vermilion)
-                vitalTile("锻炼时长", exerciseMin.map { "\($0)" } ?? "未知", "分钟", "figure.run", PaperPalette.blueInk)
-                vitalTile("站立小时", standHours.map { "\($0)" } ?? "未知", "小时", "figure.stand", PaperPalette.mutedInk)
+                vitalTile("步数", steps.map { "\($0)" } ?? "未知", "步", "figure.walk", PaperPalette.sageInk(scheme))
+                vitalTile("活动能量", activeKcal.map { "\($0)" } ?? "未知", "千卡", "flame.fill", PaperPalette.accent(scheme))
+                vitalTile("锻炼时长", exerciseMin.map { "\($0)" } ?? "未知", "分钟", "figure.run", PaperPalette.blueInk(scheme))
+                vitalTile("站立小时", standHours.map { "\($0)" } ?? "未知", "小时", "figure.stand", .secondary)
                 if distanceMeters != nil || restingHR != nil || latestHR != nil {
                     let km = distanceMeters.map { String(format: "%.2f", Double($0) / 1000.0) } ?? "未知"
-                    vitalTile("步行/跑步距离", km, distanceMeters == nil ? "" : "公里", "point.topleft.down.curvedto.point.bottomright.up", PaperPalette.blueInk)
-                    let hrText = restingHR.map { "静息 \($0)" } ?? latestHR.map { "最近 \($0)" } ?? "未知"
-                    vitalTile("心率", hrText, (restingHR != nil || latestHR != nil) ? "bpm" : "", "heart.fill", PaperPalette.vermilion)
+                    vitalTile("步行/跑步距离", km, distanceMeters == nil ? "" : "公里", "point.topleft.down.curvedto.point.bottomright.up", PaperPalette.blueInk(scheme))
+                    vitalTile("心率", heartText, heartUnit, "heart.fill", PaperPalette.accent(scheme))
                 }
             }
         }
@@ -209,16 +210,16 @@ struct HealthDetailView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 5) {
                 Image(systemName: icon).foregroundStyle(tint).font(.caption)
-                Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary).lineLimit(1)
             }
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text(value)
                     .font(.system(size: 24, weight: .heavy, design: .rounded))
                     .monospacedDigit()
                     .lineLimit(1)
-                    .minimumScaleFactor(0.6)
+                    .minimumScaleFactor(0.55)
                 if !unit.isEmpty && value != "未知" {
-                    Text(unit).font(.caption2).foregroundStyle(.secondary)
+                    Text(unit).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
         }
@@ -232,7 +233,7 @@ struct HealthDetailView: View {
         let series = days.map(metricValue)
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("诚实趋势（空缺断线）", systemImage: "chart.xyaxis.line")
+                Label("诚实趋势", systemImage: "chart.xyaxis.line")
                     .font(.subheadline.weight(.bold))
                 Spacer()
                 Picker("时段", selection: $rangeDays) {
@@ -254,7 +255,7 @@ struct HealthDetailView: View {
             HStack {
                 Text("已记日均：\(metricFormatted(stats.loggedAverage))")
                     .font(.caption.weight(.bold).monospacedDigit())
-                    .foregroundStyle(PaperPalette.vermilion)
+                    .foregroundStyle(PaperPalette.accent(scheme))
                 Spacer()
                 Text("有记录 \(stats.loggedCount) 天 · 空缺 \(stats.missingCount) 天")
                     .font(.caption2)

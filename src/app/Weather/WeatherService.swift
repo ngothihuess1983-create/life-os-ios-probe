@@ -3,10 +3,36 @@ import CoreLocation
 import Combine
 import SwiftUI
 
-/// 8 WMO weather atmospheres + day/night variant for 「天光入池」 calendar sky & future M4 Metal shader.
+/// 9 sky/weather atmosphere modes matching `Stock.metal`'s `skyPool` shader indices (0...8).
 enum SkyWeatherKind: String, CaseIterable, Codable, Identifiable, Sendable {
     case clearDay, clearNight, partlyCloudy, overcast, fog, lightRain, heavyRain, thunderstorm, snow
     var id: String { rawValue }
+
+    var shaderCode: Float {
+        switch self {
+        case .clearDay: 0
+        case .clearNight: 1
+        case .partlyCloudy: 2
+        case .overcast: 3
+        case .fog: 4
+        case .lightRain: 5
+        case .heavyRain: 6
+        case .thunderstorm: 7
+        case .snow: 8
+        }
+    }
+
+    var isHighMotion: Bool {
+        switch self {
+        case .lightRain, .heavyRain, .thunderstorm, .snow: true
+        default: false
+        }
+    }
+
+    /// True when the sky pool renders a deep dark backdrop even in Light Mode (so calendar cells switch to light ink).
+    var isDarkSky: Bool {
+        self == .clearNight || self == .thunderstorm
+    }
 
     var title: String {
         switch self {
@@ -77,7 +103,7 @@ enum SkyWeatherKind: String, CaseIterable, Codable, Identifiable, Sendable {
         case .heavyRain:
             return dark
                 ? [Color(red: 0.08, green: 0.14, blue: 0.23), Color(red: 0.12, green: 0.18, blue: 0.27)]
-                : [Color(red: 0.54, green: 0.68, blue: 0.82), Color(red: 0.70, green: 0.77, blue: 0.84)]
+                : [Color(red: 0.56, green: 0.70, blue: 0.84), Color(red: 0.72, green: 0.79, blue: 0.86)]
         case .thunderstorm:
             return [Color(red: 0.13, green: 0.15, blue: 0.26), Color(red: 0.24, green: 0.22, blue: 0.34)]
         case .snow:
@@ -133,9 +159,29 @@ private struct OpenMeteoResponse: Decodable {
     let daily: Daily
 }
 
+/// Nonisolated delegate bridge required by Swift 6 strict concurrency (keeps NSObject.init() nonisolated).
+private final class WeatherLocationBridge: NSObject, CLLocationManagerDelegate, @unchecked Sendable {
+    var onAuthChange: (@Sendable (CLAuthorizationStatus) -> Void)?
+    var onLocation: (@Sendable (Double, Double) -> Void)?
+    var onFailure: (@Sendable (String) -> Void)?
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        onAuthChange?(manager.authorizationStatus)
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let loc = locations.last else { return }
+        onLocation?(loc.coordinate.latitude, loc.coordinate.longitude)
+    }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        onFailure?(error.localizedDescription)
+    }
+}
+
 /// Pure system-GPS + offline-city Open-Meteo weather engine. NEVER falls back to IP geolocation (VPN-safe).
 @MainActor
-final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegate {
+final class WeatherService: ObservableObject {
     static let shared = WeatherService()
 
     @Published var report: WeatherReport?
@@ -145,17 +191,50 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
     @Published var selectedCity: WeatherCity?
 
     private let manager = CLLocationManager()
+    private let bridge = WeatherLocationBridge()
     private var authContinuation: CheckedContinuation<CLAuthorizationStatus, Never>?
     private var locationContinuation: CheckedContinuation<(Double, Double), Error>?
+    private var authTimeoutTask: Task<Void, Never>?
     private var locationTimeoutTask: Task<Void, Never>?
+    private var refreshTask: Task<Void, Never>?
+    private var refreshGen: UInt64 = 0
     private let cacheKey = "lifeos.weather.report.v1"
     private let cityKey = "lifeos.weather.city.v1"
     private let cacheTTL: TimeInterval = 30 * 60
 
-    override init() {
-        super.init()
-        manager.delegate = self
+    private init() {
+        bridge.onAuthChange = { [weak self] status in
+            Task { @MainActor in
+                guard let self, status != .notDetermined else { return }
+                self.authTimeoutTask?.cancel()
+                self.authTimeoutTask = nil
+                self.authContinuation?.resume(returning: status)
+                self.authContinuation = nil
+            }
+        }
+        bridge.onLocation = { [weak self] lat, lon in
+            Task { @MainActor in
+                guard let self else { return }
+                self.locationTimeoutTask?.cancel()
+                self.locationTimeoutTask = nil
+                self.locationContinuation?.resume(returning: (lat, lon))
+                self.locationContinuation = nil
+            }
+        }
+        bridge.onFailure = { [weak self] message in
+            Task { @MainActor in
+                guard let self else { return }
+                self.locationTimeoutTask?.cancel()
+                self.locationTimeoutTask = nil
+                self.locationContinuation?.resume(throwing: NSError(
+                    domain: "LifeOSWeather", code: 3, userInfo: [NSLocalizedDescriptionKey: message]
+                ))
+                self.locationContinuation = nil
+            }
+        }
+        manager.delegate = bridge
         manager.desiredAccuracy = kCLLocationAccuracyKilometer
+
         if let data = UserDefaults.standard.data(forKey: cityKey),
            let saved = try? JSONDecoder().decode(WeatherCity.self, from: data) {
             selectedCity = saved
@@ -166,8 +245,15 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
         }
     }
 
-    var effectiveKind: SkyWeatherKind {
-        previewKind ?? report?.kind ?? .clearDay
+    var isWeatherNetworkEnabled: Bool {
+        UserDefaults.standard.object(forKey: "calendarWeatherEnabled") as? Bool ?? true
+    }
+
+    /// Returns nil when no preview and no real report exists (lets PoolCalendar fall back to calm neutral ink-blue).
+    var effectiveKind: SkyWeatherKind? {
+        if let preview = previewKind { return preview }
+        guard isWeatherNetworkEnabled else { return nil }
+        return report?.kind
     }
 
     func chooseManualCity(_ city: WeatherCity) async {
@@ -185,55 +271,106 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
     }
 
     func refreshIfNeeded() async {
-        guard UserDefaults.standard.object(forKey: "calendarWeatherEnabled") as? Bool ?? true else { return }
+        guard isWeatherNetworkEnabled else { return }
         if let existing = report, Date().timeIntervalSince(existing.updatedAt) < cacheTTL {
             return
         }
         await refresh(force: false)
     }
 
+    private func cancelPendingLocationWaits() {
+        authTimeoutTask?.cancel()
+        authTimeoutTask = nil
+        if let pending = authContinuation {
+            authContinuation = nil
+            pending.resume(returning: manager.authorizationStatus)
+        }
+        locationTimeoutTask?.cancel()
+        locationTimeoutTask = nil
+        if let pending = locationContinuation {
+            locationContinuation = nil
+            pending.resume(throwing: CancellationError())
+        }
+    }
+
     func refresh(force: Bool) async {
-        guard !loading else { return }
-        guard UserDefaults.standard.object(forKey: "calendarWeatherEnabled") as? Bool ?? true else {
+        if !force && loading { return }
+        if force {
+            refreshTask?.cancel()
+            cancelPendingLocationWaits()
+        }
+        guard isWeatherNetworkEnabled else {
+            loading = false
             statusNote = "日历天气已在设置中暂停联网"
             return
         }
-        loading = true
-        defer { loading = false }
 
-        do {
-            let coord: (lat: Double, lon: Double, label: String, source: String)
-            if let city = selectedCity {
-                coord = (city.latitude, city.longitude, city.name, "手动选城")
-            } else {
-                let (lat, lon) = try await requestSystemLocation()
-                let nearest = CityCatalog.nearest(latitude: lat, longitude: lon)
-                coord = (lat, lon, nearest?.name ?? "当前位置", "系统定位")
+        refreshGen &+= 1
+        let gen = refreshGen
+        loading = true
+        statusNote = ""
+
+        let chosenCity = selectedCity
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.refreshGen == gen {
+                    self.loading = false
+                }
             }
-            let fetched = try await fetchOpenMeteo(lat: coord.lat, lon: coord.lon, cityName: coord.label, source: coord.source)
-            report = fetched
-            statusNote = "已更新"
-            if let data = try? JSONEncoder().encode(fetched) {
-                UserDefaults.standard.set(data, forKey: cacheKey)
-            }
-        } catch {
-            if report != nil {
-                statusNote = "暂无法更新，保留上次缓存"
-            } else {
-                statusNote = error.localizedDescription
+            do {
+                let coord: (lat: Double, lon: Double, label: String, source: String)
+                if let city = chosenCity {
+                    coord = (city.latitude, city.longitude, city.name, "手动选城")
+                } else {
+                    let (lat, lon) = try await self.requestSystemLocation()
+                    try Task.checkCancellation()
+                    let nearest = CityCatalog.nearest(latitude: lat, longitude: lon)
+                    coord = (lat, lon, nearest?.name ?? "当前位置", "系统定位")
+                }
+                try Task.checkCancellation()
+                let fetched = try await self.fetchOpenMeteo(
+                    lat: coord.lat, lon: coord.lon, cityName: coord.label, source: coord.source
+                )
+                try Task.checkCancellation()
+                guard self.refreshGen == gen else { return }
+                self.report = fetched
+                self.statusNote = "已更新"
+                if let data = try? JSONEncoder().encode(fetched) {
+                    UserDefaults.standard.set(data, forKey: self.cacheKey)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.refreshGen == gen else { return }
+                self.statusNote = self.report != nil
+                    ? "刷新失败（\(error.localizedDescription)），已保留上次缓存"
+                    : error.localizedDescription
             }
         }
+        refreshTask = task
+        await task.value
     }
 
     private func requestSystemLocation() async throws -> (Double, Double) {
         var status = manager.authorizationStatus
         if status == .notDetermined {
             status = await withCheckedContinuation { continuation in
-                authContinuation?.resume(returning: manager.authorizationStatus)
+                authTimeoutTask?.cancel()
+                if let prev = authContinuation {
+                    prev.resume(returning: manager.authorizationStatus)
+                }
                 authContinuation = continuation
+                authTimeoutTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(15))
+                    guard let self, let pending = self.authContinuation else { return }
+                    self.authContinuation = nil
+                    pending.resume(returning: self.manager.authorizationStatus)
+                }
                 manager.requestWhenInUseAuthorization()
             }
         }
+        try Task.checkCancellation()
         guard status == .authorizedWhenInUse || status == .authorizedAlways else {
             throw NSError(domain: "LifeOSWeather", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "未开启系统定位权限，请点上方天气胶囊手动选城（绝不用 IP 猜测）。"
@@ -241,7 +378,9 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
         }
         return try await withCheckedThrowingContinuation { continuation in
             locationTimeoutTask?.cancel()
-            locationContinuation?.resume(throwing: CancellationError())
+            if let prev = locationContinuation {
+                prev.resume(throwing: CancellationError())
+            }
             locationContinuation = continuation
             locationTimeoutTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(12))
@@ -255,44 +394,12 @@ final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegat
         }
     }
 
-    nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        let status = manager.authorizationStatus
-        Task { @MainActor in
-            guard status != .notDetermined else { return }
-            self.authContinuation?.resume(returning: status)
-            self.authContinuation = nil
-        }
-    }
-
-    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard let loc = locations.last else { return }
-        let lat = loc.coordinate.latitude
-        let lon = loc.coordinate.longitude
-        Task { @MainActor in
-            self.locationTimeoutTask?.cancel()
-            self.locationTimeoutTask = nil
-            self.locationContinuation?.resume(returning: (lat, lon))
-            self.locationContinuation = nil
-        }
-    }
-
-    nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        let message = error.localizedDescription
-        Task { @MainActor in
-            self.locationTimeoutTask?.cancel()
-            self.locationTimeoutTask = nil
-            self.locationContinuation?.resume(throwing: NSError(
-                domain: "LifeOSWeather", code: 3, userInfo: [NSLocalizedDescriptionKey: message]
-            ))
-            self.locationContinuation = nil
-        }
-    }
-
     private func fetchOpenMeteo(lat: Double, lon: Double, cityName: String, source: String) async throws -> WeatherReport {
+        // Round coordinates to ~1.1 km precision before external weather lookup.
         var comps = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
         comps.queryItems = [
-            URLQueryItem(name: "latitude", value: String(format: "%.4f", lat)),
-            URLQueryItem(name: "longitude", value: String(format: "%.4f", lon)),
+            URLQueryItem(name: "latitude", value: String(format: "%.2f", lat)),
+            URLQueryItem(name: "longitude", value: String(format: "%.2f", lon)),
             URLQueryItem(name: "current", value: "temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day"),
             URLQueryItem(name: "daily", value: "weather_code,temperature_2m_max,temperature_2m_min"),
             URLQueryItem(name: "forecast_days", value: "7"),

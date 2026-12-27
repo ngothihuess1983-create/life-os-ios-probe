@@ -142,11 +142,19 @@ enum CityCatalog {
         }
     }
 
-    static func nearest(latitude: Double, longitude: Double) -> WeatherCity? {
-        all.min { a, b in
-            let da = (a.latitude - latitude) * (a.latitude - latitude) + (a.longitude - longitude) * (a.longitude - longitude)
-            let db = (b.latitude - latitude) * (b.latitude - latitude) + (b.longitude - longitude) * (b.longitude - longitude)
-            return da < db
+    /// Finds the nearest catalog city within ~150 km using latitude-corrected equirectangular distance.
+    static func nearest(latitude: Double, longitude: Double, maxKm: Double = 150.0) -> WeatherCity? {
+        let cosLat = cos(latitude * .pi / 180.0)
+        let kmPerDeg = 111.32
+        var best: (city: WeatherCity, km: Double)?
+        for city in all {
+            let dLat = (city.latitude - latitude) * kmPerDeg
+            let dLon = (city.longitude - longitude) * kmPerDeg * cosLat
+            let dist = hypot(dLat, dLon)
+            if dist <= maxKm, best == nil || dist < best!.km {
+                best = (city, dist)
+            }
         }
+        return best?.city
     }
 }

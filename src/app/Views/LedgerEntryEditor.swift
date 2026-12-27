@@ -8,9 +8,11 @@ struct LedgerEntryRoute: Identifiable {
     let defaultAccountId: String?
     let defaultDate: Date
     var prefillAmountCents: Int64? = nil
+    var prefillCategory: String? = nil
     var prefillMerchant: String? = nil
     var prefillBrandKey: String? = nil
     var prefillSource: String? = nil
+    var prefillNotice: String? = nil
 }
 
 /// Tactile Cungen-style receipt entry studio with live notched stub preview, custom rounded calculator keypad,
@@ -40,14 +42,14 @@ struct LedgerEntryEditor: View {
         self.route = route
         let e = route.entry
         _type = State(initialValue: e?.type ?? .expense)
-        if let cents = e?.amountCents ?? route.prefillAmountCents {
+        if let cents = e?.amountCents ?? route.prefillAmountCents, cents > 0 {
             _exprText = State(initialValue: LedgerFormat.plainDecimal(cents))
         } else {
             _exprText = State(initialValue: "")
         }
         _accountId = State(initialValue: e?.accountId ?? route.defaultAccountId ?? "")
         _targetAccountId = State(initialValue: e?.targetAccountId ?? "")
-        _category = State(initialValue: e?.category ?? (e == nil ? "餐饮" : ""))
+        _category = State(initialValue: e?.category ?? route.prefillCategory ?? (e == nil ? "餐饮" : ""))
         _merchant = State(initialValue: e?.merchant ?? route.prefillMerchant ?? "")
         _note = State(initialValue: e?.note ?? "")
         _date = State(initialValue: route.defaultDate)
@@ -109,7 +111,26 @@ struct LedgerEntryEditor: View {
         return old.currency != .CNY || old.targetCents != nil
     }
 
-    /// Builds a validated `LedgerEntry`, preserving historical FX snapshots on edits unless monetary legs changed or user opted in.
+    private func resolvedBrandKey(for cleanMerchant: String) -> String? {
+        if let matched = BrandCatalog.matchMerchant(cleanMerchant)?.key {
+            return matched
+        }
+        if let old = route.entry, old.merchant == cleanMerchant {
+            return old.brandKey
+        }
+        if route.entry == nil, route.prefillMerchant == cleanMerchant {
+            return route.prefillBrandKey
+        }
+        return nil
+    }
+
+    /// Detach `recurringRuleId` cleanly if the user changes a recurring entry's type/direction (prevents LedgerWire mismatch).
+    private var effectiveRecurringRuleId: String? {
+        guard let old = route.entry, let ruleId = old.recurringRuleId else { return nil }
+        return old.type == type ? ruleId : nil
+    }
+
+    /// Builds a validated `LedgerEntry`, preserving historical FX snapshots on edits unless currency shape changed or user opted in.
     private func buildEntry(amountCents: Int64) throws -> LedgerEntry {
         guard let source = sourceAccount else { throw LedgerError.invalid }
         var resolvedTarget: LedgerAccount? = nil
@@ -122,10 +143,10 @@ struct LedgerEntryEditor: View {
             resolvedTarget = target
         }
 
-        let matchedBrand = BrandCatalog.matchMerchant(merchant)?.key
         let cleanCategory = needsTarget ? "" : category.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanMerchant = merchant.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let brandKey = resolvedBrandKey(for: cleanMerchant)
 
         if let old = route.entry, !refreshFXToToday {
             let oldTargetCurrency = old.targetAccountId.flatMap { id in model.ledger.accounts.first { $0.id == id }?.currency }
@@ -156,10 +177,10 @@ struct LedgerEntryEditor: View {
                     targetRateMicros: targetRate,
                     category: cleanCategory,
                     merchant: cleanMerchant,
-                    brandKey: matchedBrand ?? old.brandKey,
+                    brandKey: brandKey,
                     note: cleanNote,
                     businessDate: Day.key(date),
-                    recurringRuleId: old.recurringRuleId,
+                    recurringRuleId: effectiveRecurringRuleId,
                     source: old.source,
                     voided: false
                 )
@@ -179,10 +200,10 @@ struct LedgerEntryEditor: View {
             targetAccountId: resolvedTarget?.id,
             category: cleanCategory,
             merchant: cleanMerchant,
-            brandKey: matchedBrand ?? route.entry?.brandKey ?? route.prefillBrandKey,
+            brandKey: brandKey,
             note: cleanNote,
             businessDate: Day.key(date),
-            recurringRuleId: route.entry?.recurringRuleId,
+            recurringRuleId: effectiveRecurringRuleId,
             source: route.entry?.source ?? route.prefillSource ?? "manual",
             voided: false
         )
@@ -194,6 +215,7 @@ struct LedgerEntryEditor: View {
         if cents > 0, let valid = try? buildEntry(amountCents: cents) {
             return valid
         }
+        let cleanMerchant = merchant.trimmingCharacters(in: .whitespacesAndNewlines)
         return LedgerEntry(
             id: route.entry?.id ?? "preview",
             type: type,
@@ -204,12 +226,25 @@ struct LedgerEntryEditor: View {
             accountId: sourceAccount?.id ?? "",
             targetAccountId: needsTarget ? targetAccount?.id : nil,
             category: needsTarget ? "" : category,
-            merchant: merchant,
-            brandKey: BrandCatalog.matchMerchant(merchant)?.key ?? route.prefillBrandKey,
+            merchant: cleanMerchant,
+            brandKey: resolvedBrandKey(for: cleanMerchant),
             note: note,
             businessDate: Day.key(date),
             source: route.entry?.source ?? route.prefillSource ?? "manual"
         )
+    }
+
+    /// Names any missing currency quote accurately for cross-currency transfers/repayments.
+    private func missingCurrencies(source: LedgerAccount, target: LedgerAccount?) -> [CurrencyCode] {
+        var missing: [CurrencyCode] = []
+        if source.currency != .CNY, (try? LedgerEngine.quote(source.currency, in: model.ledger)) == nil {
+            missing.append(source.currency)
+        }
+        if let target, target.currency != .CNY, target.currency != source.currency,
+           (try? LedgerEngine.quote(target.currency, in: model.ledger)) == nil {
+            missing.append(target.currency)
+        }
+        return missing
     }
 
     private func saveEntry() {
@@ -219,10 +254,10 @@ struct LedgerEntryEditor: View {
         }
         do {
             let entry = try buildEntry(amountCents: cents)
-            if model.saveLedgerEntry(entry, replacing: route.expectedVersion) {
-                dismiss()
+            if let err = model.saveLedgerEntry(entry, replacing: route.expectedVersion) {
+                errorMessage = err
             } else {
-                errorMessage = model.notice ?? "保存失败，记录版本可能已变更"
+                dismiss()
             }
         } catch LedgerError.missingRate {
             errorMessage = "缺少外币汇率，请先在「钱包 → 右上角汇率」中配置对应汇率"
@@ -250,7 +285,8 @@ struct LedgerEntryEditor: View {
             }
             exprText.append(key)
         case ".":
-            let lastSegment = exprText.split { $0 == "+" || $0 == "-" }.last.map(String.init) ?? ""
+            // Keep trailing empty subsequence after '+' / '-' so decimals after an operator work cleanly.
+            let lastSegment = exprText.split(omittingEmptySubsequences: false) { $0 == "+" || $0 == "-" }.last.map(String.init) ?? ""
             if lastSegment.contains(".") { return }
             if exprText.isEmpty || exprText.last == "+" || exprText.last == "-" {
                 exprText.append("0.")
@@ -258,7 +294,7 @@ struct LedgerEntryEditor: View {
                 exprText.append(".")
             }
         default:
-            let lastSegment = exprText.split { $0 == "+" || $0 == "-" }.last.map(String.init) ?? ""
+            let lastSegment = exprText.split(omittingEmptySubsequences: false) { $0 == "+" || $0 == "-" }.last.map(String.init) ?? ""
             if let dot = lastSegment.firstIndex(of: ".") {
                 let decimals = lastSegment.distance(from: dot, to: lastSegment.endIndex) - 1
                 if decimals >= 2 { return }
@@ -277,7 +313,18 @@ struct LedgerEntryEditor: View {
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 14) {
-                            // Live notched receipt preview
+                            if let prefillNotice = route.prefillNotice {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "info.circle.fill")
+                                        .foregroundStyle(PaperPalette.accent(scheme))
+                                    Text(prefillNotice)
+                                        .font(.caption)
+                                }
+                                .padding(11)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(PaperPalette.accent(scheme).opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                            }
+
                             ReceiptStubCard(
                                 entry: livePreviewEntry,
                                 accountName: sourceAccount?.name ?? "账户",
@@ -285,7 +332,6 @@ struct LedgerEntryEditor: View {
                                 targetCurrency: targetAccount?.currency
                             )
 
-                            // 4-type switcher
                             HStack(spacing: 6) {
                                 ForEach([LedgerType.expense, .income, .transfer, .repayment], id: \.self) { item in
                                     Button {
@@ -300,19 +346,18 @@ struct LedgerEntryEditor: View {
                                             .font(.subheadline.weight(.bold))
                                             .frame(maxWidth: .infinity)
                                             .padding(.vertical, 8)
-                                            .background(type == item ? PaperPalette.vermilion : PaperPalette.cardSurface(scheme), in: Capsule())
+                                            .background(type == item ? PaperPalette.accent(scheme) : PaperPalette.cardSurface(scheme), in: Capsule())
                                             .foregroundStyle(type == item ? .white : .primary)
                                     }
                                     .buttonStyle(.plain)
                                 }
                             }
 
-                            // Expression readout + cross-currency banner
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(alignment: .firstTextBaseline) {
                                     Text(LedgerFormat.symbol(sourceAccount?.currency ?? .CNY))
                                         .font(.title2.bold())
-                                        .foregroundStyle(PaperPalette.vermilion)
+                                        .foregroundStyle(PaperPalette.accent(scheme))
                                     Text(exprText.isEmpty ? "0.00" : exprText)
                                         .font(.system(size: 32, weight: .heavy, design: .rounded))
                                         .monospacedDigit()
@@ -323,7 +368,7 @@ struct LedgerEntryEditor: View {
                                     if exprText.contains("+") || exprText.contains("-"), let val = evaluatedCents {
                                         Text("= \(LedgerFormat.money(val, currency: sourceAccount?.currency ?? .CNY))")
                                             .font(.caption.weight(.bold).monospacedDigit())
-                                            .foregroundStyle(PaperPalette.vermilion)
+                                            .foregroundStyle(PaperPalette.accent(scheme))
                                     }
                                 }
                                 .padding(.horizontal, 14)
@@ -331,16 +376,28 @@ struct LedgerEntryEditor: View {
                                 .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                                 .onTapGesture { textInputFocused = false }
 
-                                if let target = targetAccount, needsTarget, let source = sourceAccount, target.currency != source.currency {
-                                    if let previewCents = livePreviewEntry.targetCents, let tRate = livePreviewEntry.targetRateMicros {
-                                        Text("跨币种快照：\(LedgerFormat.money(livePreviewEntry.amountCents, currency: source.currency)) → \(LedgerFormat.money(previewCents, currency: target.currency))（目标汇率 \(LedgerFormat.formatMicros(tRate))）")
+                                if let source = sourceAccount {
+                                    let missing = missingCurrencies(source: source, target: needsTarget ? targetAccount : nil)
+                                    if !missing.isEmpty && evaluatedCents != nil {
+                                        let codes = missing.map(\.rawValue).joined(separator: "、")
+                                        Text("尚未配置 \(codes) 汇率，请先在「钱包 → 右上角汇率」设置后再保存")
                                             .font(.caption2)
-                                            .foregroundStyle(PaperPalette.blueInk)
+                                            .foregroundStyle(PaperPalette.accent(scheme))
                                             .padding(.horizontal, 4)
-                                    } else if evaluatedCents != nil {
-                                        Text("尚未配置 \(source.currency == .CNY ? target.currency.rawValue : source.currency.rawValue) 汇率，请先在「钱包 → 右上角汇率」设置后再保存")
+                                    } else if let target = targetAccount, needsTarget, target.currency != source.currency,
+                                              let previewCents = livePreviewEntry.targetCents {
+                                        let rateNote: String = {
+                                            if target.currency == .CNY {
+                                                return "源汇率 1 \(source.currency.rawValue) = \(LedgerFormat.formatMicros(livePreviewEntry.fxRateMicros)) CNY"
+                                            }
+                                            if let tRate = livePreviewEntry.targetRateMicros {
+                                                return "目标汇率 1 \(target.currency.rawValue) = \(LedgerFormat.formatMicros(tRate)) CNY"
+                                            }
+                                            return ""
+                                        }()
+                                        Text("跨币种快照：\(LedgerFormat.money(livePreviewEntry.amountCents, currency: source.currency)) → \(LedgerFormat.money(previewCents, currency: target.currency))（\(rateNote)）")
                                             .font(.caption2)
-                                            .foregroundStyle(PaperPalette.vermilion)
+                                            .foregroundStyle(PaperPalette.blueInk(scheme))
                                             .padding(.horizontal, 4)
                                     }
                                 }
@@ -348,19 +405,17 @@ struct LedgerEntryEditor: View {
                                 if isHistoricalForeignEdit {
                                     Toggle("按今日最新汇率重新折算（默认锁定历史快照）", isOn: $refreshFXToToday)
                                         .font(.caption)
-                                        .tint(PaperPalette.vermilion)
+                                        .tint(PaperPalette.accent(scheme))
                                         .padding(.horizontal, 4)
                                 }
                             }
 
-                            // Source account horizontal chips
                             accountChipStrip(
                                 title: needsTarget ? "转出账户" : "账户",
                                 accounts: selectableSources,
                                 selectedId: $accountId
                             )
 
-                            // Target account horizontal chips for transfer/repayment
                             if needsTarget {
                                 accountChipStrip(
                                     title: type == .repayment ? "还款目标账户" : "转入账户",
@@ -368,7 +423,6 @@ struct LedgerEntryEditor: View {
                                     selectedId: $targetAccountId
                                 )
                             } else {
-                                // Category chip grid
                                 VStack(alignment: .leading, spacing: 8) {
                                     Text("分类").font(.caption.weight(.bold)).foregroundStyle(.secondary)
                                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 8)], spacing: 8) {
@@ -385,14 +439,14 @@ struct LedgerEntryEditor: View {
                                                 .frame(maxWidth: .infinity)
                                                 .padding(.vertical, 8)
                                                 .background(
-                                                    selected ? PaperPalette.vermilion.opacity(0.18) : PaperPalette.cardSurface(scheme),
+                                                    selected ? PaperPalette.accent(scheme).opacity(0.18) : PaperPalette.cardSurface(scheme),
                                                     in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                                                 )
                                                 .overlay(
                                                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                        .stroke(selected ? PaperPalette.vermilion : .clear, lineWidth: 1.2)
+                                                        .stroke(selected ? PaperPalette.accent(scheme) : .clear, lineWidth: 1.2)
                                                 )
-                                                .foregroundStyle(selected ? PaperPalette.vermilion : .primary)
+                                                .foregroundStyle(selected ? PaperPalette.accent(scheme) : .primary)
                                             }
                                             .buttonStyle(.plain)
                                         }
@@ -400,7 +454,6 @@ struct LedgerEntryEditor: View {
                                 }
                             }
 
-                            // Compact merchant + note + date bar
                             VStack(spacing: 10) {
                                 if !needsTarget {
                                     HStack(spacing: 8) {
@@ -433,11 +486,17 @@ struct LedgerEntryEditor: View {
                                     .buttonStyle(.plain)
 
                                     if Day.allowsYesterday(Date()) {
-                                        Button("记在昨天") { date = Day.offset(-1, from: Date()) }
-                                            .font(.caption.weight(.semibold))
-                                            .padding(.horizontal, 10).padding(.vertical, 7)
-                                            .background(PaperPalette.vermilion.opacity(0.14), in: Capsule())
-                                            .foregroundStyle(PaperPalette.vermilion)
+                                        let isYesterday = Day.calendar().isDateInYesterday(date)
+                                        Button(isYesterday ? "已归属昨天 · 切回今天" : "凌晨归属昨天") {
+                                            date = isYesterday ? Date() : Day.offset(-1, from: Date())
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 10).padding(.vertical, 7)
+                                        .background(
+                                            isYesterday ? PaperPalette.accent(scheme) : PaperPalette.accent(scheme).opacity(0.14),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(isYesterday ? .white : PaperPalette.accent(scheme))
                                     }
                                     Spacer()
                                     if let existing = route.entry, !existing.voided {
@@ -447,7 +506,7 @@ struct LedgerEntryEditor: View {
                                 }
 
                                 if showDatePicker {
-                                    DatePicker("归属日期", selection: $date, in: ...Date(), displayedComponents: .date)
+                                    DatePicker("归属日期", selection: $date, in: ...max(Date(), date), displayedComponents: .date)
                                         .datePickerStyle(.graphical)
                                         .padding(10)
                                         .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 16))
@@ -465,7 +524,6 @@ struct LedgerEntryEditor: View {
                         .padding(.vertical, 12)
                     }
 
-                    // Custom tactile rounded calculator keypad (collapses while editing text fields)
                     if !textInputFocused {
                         tactileKeypad
                     }
@@ -487,10 +545,10 @@ struct LedgerEntryEditor: View {
             .confirmationDialog("作废后余额立即回退，历史版本仍保留可查。", isPresented: $confirmVoid) {
                 Button("确认作废", role: .destructive) {
                     if let existing = route.entry {
-                        if model.voidLedgerEntry(existing, replacing: route.expectedVersion) {
-                            dismiss()
+                        if let err = model.voidLedgerEntry(existing, replacing: route.expectedVersion) {
+                            errorMessage = err
                         } else {
-                            errorMessage = model.notice ?? "作废失败，记录版本可能已变更"
+                            dismiss()
                         }
                     }
                 }
@@ -512,15 +570,19 @@ struct LedgerEntryEditor: View {
     }
 
     private var emptyAccountPrompt: some View {
-        VStack(spacing: 14) {
+        let hasArchived = model.ledger.accounts.contains(where: \.archived)
+        return VStack(spacing: 14) {
             Spacer()
             Image(systemName: "wallet.bifold")
                 .font(.system(size: 40))
-                .foregroundStyle(PaperPalette.vermilion)
+                .foregroundStyle(PaperPalette.accent(scheme))
             Text("还没有可用账户")
                 .font(.headline)
-            Text("先一键建好常用钱包，就能立即开始复式记账与余额推演。")
+            Text(hasArchived
+                 ? "已有账户全部处于归档状态。可直接一键新建常用钱包，或返回「钱包」取消归档。"
+                 : "先一键建好常用钱包，就能立即开始复式记账与余额推演。")
                 .font(.caption).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
             Button("一键建好常用钱包（微信/支付宝/储蓄卡/信用卡）") {
                 model.seedDefaultAccounts()
             }
@@ -560,8 +622,8 @@ struct LedgerEntryEditor: View {
                                 }
                             }
                             .padding(.horizontal, 10).padding(.vertical, 7)
-                            .background(selected ? PaperPalette.vermilion.opacity(0.14) : PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 14))
-                            .overlay(RoundedRectangle(cornerRadius: 14).stroke(selected ? PaperPalette.vermilion : .clear, lineWidth: 1.3))
+                            .background(selected ? PaperPalette.accent(scheme).opacity(0.14) : PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 14))
+                            .overlay(RoundedRectangle(cornerRadius: 14).stroke(selected ? PaperPalette.accent(scheme) : .clear, lineWidth: 1.3))
                         }
                         .buttonStyle(.plain)
                     }
@@ -590,7 +652,7 @@ struct LedgerEntryEditor: View {
                                 .frame(maxWidth: .infinity)
                                 .frame(height: 46)
                                 .background(
-                                    isSubmit ? PaperPalette.vermilion : PaperPalette.keypadSurface(scheme),
+                                    isSubmit ? PaperPalette.accent(scheme) : PaperPalette.keypadSurface(scheme),
                                     in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                                 )
                                 .foregroundStyle(isSubmit ? .white : Color.primary)
@@ -615,11 +677,13 @@ struct RecurringEditRoute: Identifiable {
     let expectedVersion: String?
 }
 
-/// Manager sheet for Recurring Expense & Income rules: supports create, full edit (with optimistic lock), and pause/resume.
+/// Manager sheet for Recurring Expense & Income rules: create, edit (preserving month-end anchorDay), and pause/resume.
 struct RecurringManagerSheet: View {
     @EnvironmentObject private var model: LifeModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
     @State private var editRoute: RecurringEditRoute?
+    @State private var inlineError: String?
 
     private var accountNames: [String: String] {
         Dictionary(uniqueKeysWithValues: model.ledger.accounts.map { ($0.id, $0.name) })
@@ -628,6 +692,12 @@ struct RecurringManagerSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                if let inlineError {
+                    Section {
+                        Text(inlineError).font(.caption).foregroundStyle(.red)
+                    }
+                }
+
                 if model.ledger.rules.isEmpty {
                     Section {
                         Text("还没有周期账单。你可以把房租、水电、会员订阅或固定工资加进来，系统会自动推演未来 30/90 天余额。")
@@ -645,15 +715,15 @@ struct RecurringManagerSheet: View {
                                 } label: {
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack(spacing: 6) {
-                                            Text(rule.title).font(.subheadline.weight(.bold))
+                                            Text(rule.title).font(.subheadline.weight(.bold)).lineLimit(1)
                                             Text(rule.direction == .income ? "周期收入" : "周期支出")
                                                 .font(.caption2.weight(.bold))
                                                 .padding(.horizontal, 6).padding(.vertical, 2)
                                                 .background(
-                                                    (rule.direction == .income ? PaperPalette.sageInk : PaperPalette.vermilion).opacity(0.14),
+                                                    (rule.direction == .income ? PaperPalette.sageInk(scheme) : PaperPalette.accent(scheme)).opacity(0.14),
                                                     in: Capsule()
                                                 )
-                                                .foregroundStyle(rule.direction == .income ? PaperPalette.sageInk : PaperPalette.vermilion)
+                                                .foregroundStyle(rule.direction == .income ? PaperPalette.sageInk(scheme) : PaperPalette.accent(scheme))
                                             if rule.paused {
                                                 Text("已暂停")
                                                     .font(.caption2.weight(.bold))
@@ -663,6 +733,7 @@ struct RecurringManagerSheet: View {
                                         Text("\(LedgerFormat.cadenceLabel(rule.cadence)) · 下次 \(rule.nextDueDate) · \(accountNames[rule.accountId] ?? "账户")")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
+                                            .lineLimit(1)
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .contentShape(Rectangle())
@@ -672,13 +743,15 @@ struct RecurringManagerSheet: View {
                                 VStack(alignment: .trailing, spacing: 4) {
                                     Text(LedgerFormat.money(rule.amountCents, currency: rule.currency))
                                         .font(.subheadline.weight(.bold)).monospacedDigit()
+                                        .lineLimit(1)
                                     Button(rule.paused ? "恢复" : "暂停") {
-                                        model.setRecurringPaused(!rule.paused, ruleId: rule.id, on: model.today, in: snap)
+                                        inlineError = model.setRecurringPaused(!rule.paused, ruleId: rule.id, on: model.today, in: snap)
                                     }
                                     .font(.caption.weight(.semibold))
                                     .buttonStyle(.bordered)
                                     .controlSize(.mini)
                                 }
+                                .layoutPriority(1)
                             }
                         }
                     }
@@ -696,7 +769,7 @@ struct RecurringManagerSheet: View {
                 }
             }
             .sheet(item: $editRoute) { route in
-                RecurringRuleEditorSheet(route: route)
+                RecurringRuleEditorSheet(route: route).privacyCurtain()
             }
         }
     }
@@ -773,6 +846,21 @@ private struct RecurringRuleEditorSheet: View {
         default: cadence = .monthly
         }
         let existing = route.rule
+        let nextKey = Day.key(nextDate)
+        // Preserve month-end anchorDay (e.g. 31st clamped to Feb 28) when cadence and nextDueDate are unchanged.
+        let resolvedAnchor: Int?
+        if cadence == .monthly || cadence == .yearly {
+            if let existing, existing.cadence == cadence, existing.nextDueDate == nextKey, let oldAnchor = existing.anchorDay {
+                resolvedAnchor = oldAnchor
+            } else {
+                resolvedAnchor = Day.calendar().component(.day, from: nextDate)
+            }
+        } else {
+            resolvedAnchor = nil
+        }
+        let brandKey = BrandCatalog.matchMerchant(clean)?.key
+            ?? (existing?.title == clean ? existing?.brandKey : nil)
+
         let rule = RecurringRule(
             id: existing?.id ?? "rec-\(UUID().uuidString.lowercased())",
             direction: direction,
@@ -782,18 +870,18 @@ private struct RecurringRuleEditorSheet: View {
             accountId: acc.id,
             category: existing?.category.isEmpty == false ? (existing?.category ?? "") : (direction == .income ? "工资" : "固定支出"),
             merchant: clean,
-            brandKey: BrandCatalog.matchMerchant(clean)?.key ?? existing?.brandKey,
+            brandKey: brandKey,
             cadence: cadence,
-            nextDueDate: Day.key(nextDate),
-            anchorDay: (cadence == .monthly || cadence == .yearly) ? Day.calendar().component(.day, from: nextDate) : nil,
+            nextDueDate: nextKey,
+            anchorDay: resolvedAnchor,
             paused: existing?.paused ?? false,
             pausedSince: existing?.pausedSince,
             remindDaysBefore: max(0, remindDays)
         )
-        if model.saveRecurringRule(rule, replacing: route.expectedVersion) {
-            dismiss()
+        if let err = model.saveRecurringRule(rule, replacing: route.expectedVersion) {
+            errorMessage = err
         } else {
-            errorMessage = model.notice ?? "周期账单保存失败，请重试"
+            dismiss()
         }
     }
 

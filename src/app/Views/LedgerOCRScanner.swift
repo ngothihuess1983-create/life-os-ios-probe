@@ -1,43 +1,27 @@
 import SwiftUI
 import PhotosUI
-import ImageIO
-import Vision
 
-/// Bridges screenshot Vision OCR directly into the v3 `LedgerEntryEditor` so scanned receipts land inside `v3_ledger_core`.
+/// Bridges screenshot Vision OCR V2 (`Capture.scanReceipt`) directly into the v3 `LedgerEntryEditor`,
+/// carrying merchant, category, brand, payment channel account match, and inline review notices (zero alert collision).
 struct LedgerScreenshotButton: View {
     let date: Date
     @EnvironmentObject private var model: LifeModel
     @State private var item: PhotosPickerItem?
     @State private var busy = false
 
-    private static func scanReceipt(_ data: Data, dateKey: String) async throws -> (amountCents: Int64?, merchant: String?, brandKey: String?) {
-        try await Task.detached(priority: .userInitiated) {
-            guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { throw JournalError.invalid }
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 2048
-            ]
-            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-                throw JournalError.invalid
+    private func matchedAccountId(for result: ReceiptV2Result) -> String? {
+        let activeCNY = model.ledger.accounts.filter { !$0.archived && $0.currency == .CNY }
+        guard !activeCNY.isEmpty else { return nil }
+        if let hint = result.accountHintKey?.lowercased(),
+           let found = activeCNY.first(where: { $0.iconKey.lowercased() == hint }) {
+            return found.id
+        }
+        if let ch = result.paymentChannel?.lowercased(), !ch.isEmpty {
+            if let found = activeCNY.first(where: { $0.name.lowercased().contains(ch) || ch.contains($0.name.lowercased()) }) {
+                return found.id
             }
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = .accurate
-            request.recognitionLanguages = ["zh-Hans", "en-US"]
-            request.usesLanguageCorrection = false
-            try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
-            let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first }
-            let draft = ReceiptParser.classify(
-                lines.map { ($0.string, $0.confidence) },
-                fact: .expense,
-                id: "ledger-ocr",
-                now: Date(),
-                key: dateKey
-            )
-            let matchedBrand = lines.lazy.compactMap { BrandCatalog.matchMerchant($0.string) }.first
-            let cents = draft.value.map { Int64($0) }
-            return (cents, matchedBrand?.name, matchedBrand?.key)
-        }.value
+        }
+        return activeCNY.first?.id
     }
 
     var body: some View {
@@ -51,7 +35,6 @@ struct LedgerScreenshotButton: View {
         .disabled(busy)
         .onChange(of: item) { _, selected in
             guard let selected else { return }
-            let key = Day.key(date)
             busy = true
             Task {
                 defer { busy = false; item = nil }
@@ -59,19 +42,31 @@ struct LedgerScreenshotButton: View {
                     guard let data = try await selected.loadTransferable(type: Data.self) else {
                         throw JournalError.invalid
                     }
-                    let extracted = try await Self.scanReceipt(data, dateKey: key)
-                    if extracted.amountCents == nil && extracted.merchant == nil {
-                        model.notice = "未识别到明确金额，已打开记账页供手工确认"
+                    let result = try await Capture.scanReceipt(data, date: date)
+                    let positiveCents = result.amountCents.flatMap { $0 > 0 ? $0 : nil }
+                    let inlineNotice: String?
+                    if result.isRefundOrIncome {
+                        inlineNotice = "检测到退款或收款字样，请核对类型（支出/收入）与金额后再入账。"
+                    } else if positiveCents == nil {
+                        inlineNotice = "未识别到明确实付金额，请手工核对后保存。"
+                    } else if result.needsReview {
+                        inlineNotice = result.reviewReason ?? "识别置信度一般，请核对金额、分类与账户后保存。"
+                    } else {
+                        inlineNotice = nil
                     }
+
+                    let parsedDate = Day.date(result.businessDate).map { min($0, Date()) } ?? date
                     model.ledgerEditor = LedgerEntryRoute(
                         entry: nil,
                         expectedVersion: nil,
-                        defaultAccountId: nil,
-                        defaultDate: date,
-                        prefillAmountCents: extracted.amountCents,
-                        prefillMerchant: extracted.merchant,
-                        prefillBrandKey: extracted.brandKey,
-                        prefillSource: "vision"
+                        defaultAccountId: matchedAccountId(for: result),
+                        defaultDate: parsedDate,
+                        prefillAmountCents: positiveCents,
+                        prefillCategory: result.category.isEmpty ? nil : result.category,
+                        prefillMerchant: result.merchant.isEmpty ? nil : result.merchant,
+                        prefillBrandKey: result.brandKey,
+                        prefillSource: "vision",
+                        prefillNotice: inlineNotice
                     )
                 } catch {
                     model.notice = error.localizedDescription

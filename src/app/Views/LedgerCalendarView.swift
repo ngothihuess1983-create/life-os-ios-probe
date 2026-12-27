@@ -1,28 +1,35 @@
 import SwiftUI
 
-/// Secondary Water Pool Calendar page pushed from Tab 2 (`记账`), featuring 「天光入池」 pure-GPS weather capsule,
-/// 7-day forecast + offline 112-city search, daily income/expense in cells, and Cungen 0.8.6.1's streamlined bottom layout.
+/// Secondary Water Pool Calendar page pushed from Tab 2 (`记账`), featuring 「天光入池」 9-mode Metal skyPool shader,
+/// pure-GPS weather capsule, 7-day forecast + offline 110-city search, daily income/expense cells, and Cungen 0.8.6.1 bottom layout.
 struct LedgerCalendarView: View {
     @EnvironmentObject private var model: LifeModel
     @ObservedObject private var weather = WeatherService.shared
     @Environment(\.colorScheme) private var scheme
     @State private var date = Date()
+    @State private var isScrubbing = false
     @State private var showWeatherSheet = false
 
     private var dayKey: String { Day.key(date) }
     private var monthPrefix: String { LedgerFormat.monthPrefix(of: date) }
+    private var isViewingCurrentMonth: Bool { monthPrefix == String(model.today.prefix(7)) }
 
-    private var monthTotals: LedgerTotals? {
-        let items = model.ledger.entries.filter { !$0.voided && $0.businessDate.hasPrefix(monthPrefix) }
-        return try? LedgerEngine.totals(items)
+    private var monthEntries: [LedgerEntry] {
+        model.ledger.entries.filter { !$0.voided && $0.businessDate.hasPrefix(monthPrefix) }
     }
+
+    private var monthTotals: LedgerTotals? { try? LedgerEngine.totals(monthEntries) }
+    private var hasMonthExpense: Bool { monthEntries.contains { $0.type == .expense } }
+    private var hasMonthIncome: Bool { monthEntries.contains { $0.type == .income } }
 
     private var selectedDayEntries: [LedgerEntry] {
         model.ledger.entries.filter { !$0.voided && $0.businessDate == dayKey }
     }
 
+    /// Anchored strictly to `model.today` and shown only for the current month.
     private var upcomingExpenses: [LedgerDue] {
-        (try? LedgerEngine.remainingExpenses(model.ledger, from: dayKey)) ?? []
+        guard isViewingCurrentMonth else { return [] }
+        return (try? LedgerEngine.remainingExpenses(model.ledger, from: model.today)) ?? []
     }
 
     private var dedupedUpcomingExpenses: [LedgerDue] {
@@ -40,7 +47,7 @@ struct LedgerCalendarView: View {
             VStack(spacing: 18) {
                 weatherCapsuleBar
 
-                PoolCalendar(date: $date, skyKind: weather.effectiveKind)
+                PoolCalendar(date: $date, skyKind: weather.effectiveKind, isScrubbing: $isScrubbing)
 
                 // Streamlined monthly summary (Cungen 0.8.6.1 layout)
                 VStack(alignment: .leading, spacing: 10) {
@@ -54,9 +61,9 @@ struct LedgerCalendarView: View {
                     }
 
                     HStack {
-                        miniMetric("支出", LedgerFormat.money(monthTotals?.expenseCents), PaperPalette.vermilion)
+                        miniMetric("支出", hasMonthExpense ? LedgerFormat.money(monthTotals?.expenseCents) : "—", PaperPalette.accent(scheme))
                         Spacer()
-                        miniMetric("收入", LedgerFormat.money(monthTotals?.incomeCents), PaperPalette.sageInk)
+                        miniMetric("收入", hasMonthIncome ? LedgerFormat.money(monthTotals?.incomeCents) : "—", PaperPalette.sageInk(scheme))
                         Spacer()
                         miniMetric("结余", LedgerFormat.money(monthTotals?.netCents, signed: true), Color.primary)
                     }
@@ -69,28 +76,34 @@ struct LedgerCalendarView: View {
                             HStack {
                                 Label("本月还要扣", systemImage: "calendar.badge.clock")
                                     .font(.caption.weight(.bold))
-                                    .foregroundStyle(PaperPalette.vermilion)
+                                    .foregroundStyle(PaperPalette.accent(scheme))
                                 Spacer()
                                 Text("\(upcomingExpenses.count) 期未扣")
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
                             ForEach(deduped.prefix(4)) { due in
-                                HStack {
-                                    Text(due.rule.title).font(.caption.weight(.semibold))
+                                HStack(spacing: 6) {
+                                    Text(due.rule.title)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
                                     Text(LedgerFormat.shortDateLabel(due.date))
                                         .font(.caption2.monospacedDigit())
                                         .foregroundStyle(.secondary)
+                                        .lineLimit(1)
                                     Spacer()
                                     Text(LedgerFormat.money(due.rule.amountCents, currency: due.rule.currency))
                                         .font(.caption.weight(.bold).monospacedDigit())
+                                        .lineLimit(1)
+                                        .layoutPriority(1)
                                     Button("入账") {
                                         model.settleRecurring(due, in: snap)
                                     }
                                     .font(.caption2.weight(.bold))
                                     .padding(.horizontal, 8).padding(.vertical, 3)
-                                    .background(PaperPalette.vermilion, in: Capsule())
+                                    .background(PaperPalette.accent(scheme), in: Capsule())
                                     .foregroundStyle(.white)
+                                    .layoutPriority(1)
                                 }
                             }
                         }
@@ -155,42 +168,53 @@ struct LedgerCalendarView: View {
             .padding(.vertical, 14)
             .frame(maxWidth: .infinity)
         }
+        .scrollDisabled(isScrubbing)
         .background(Desk())
         .navigationTitle("水池日历")
         .navigationBarTitleDisplayMode(.inline)
         .task {
             await weather.refreshIfNeeded()
         }
+        .onChange(of: model.today) { old, _ in
+            if Day.key(date) == old { date = Date() }
+        }
         .sheet(isPresented: $showWeatherSheet) {
-            WeatherDetailSheet()
+            WeatherDetailSheet().privacyCurtain()
         }
     }
 
     private var weatherCapsuleBar: some View {
-        Button {
+        let icon = weather.effectiveKind?.symbol ?? "cloud.sun"
+        return Button {
             showWeatherSheet = true
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: weather.effectiveKind.symbol)
-                    .foregroundStyle(PaperPalette.vermilion)
+                Image(systemName: icon)
+                    .foregroundStyle(PaperPalette.accent(scheme))
                 if let r = weather.report {
                     Text("\(r.cityName) · \(weather.previewKind?.title ?? r.kind.title) \(Int(r.temperatureC.rounded()))°")
                         .font(.caption.weight(.bold).monospacedDigit())
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                     if weather.previewKind != nil {
                         Text("预览")
                             .font(.caption2.weight(.bold))
                             .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(PaperPalette.vermilion.opacity(0.16), in: Capsule())
-                            .foregroundStyle(PaperPalette.vermilion)
+                            .background(PaperPalette.accent(scheme).opacity(0.16), in: Capsule())
+                            .foregroundStyle(PaperPalette.accent(scheme))
                     }
                 } else {
                     Text(weather.loading ? "正在获取天光天气…" : "天光天气 · 点按定位或选城")
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 Text("7 日预报")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .layoutPriority(1)
                 Image(systemName: "chevron.right")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -207,6 +231,8 @@ struct LedgerCalendarView: View {
             Text(title).font(.caption2).foregroundStyle(.secondary)
             Text(value)
                 .font(.subheadline.weight(.bold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
                 .foregroundStyle(color)
         }
     }
@@ -215,6 +241,7 @@ struct LedgerCalendarView: View {
 private struct WeatherDetailSheet: View {
     @ObservedObject private var weather = WeatherService.shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
     @AppStorage("calendarWeatherEnabled") private var weatherEnabled = true
     @AppStorage("calendarWeatherFXEnabled") private var weatherFXEnabled = true
     @State private var cityQuery = ""
@@ -227,7 +254,7 @@ private struct WeatherDetailSheet: View {
                         HStack {
                             Image(systemName: r.kind.symbol)
                                 .font(.title)
-                                .foregroundStyle(PaperPalette.vermilion)
+                                .foregroundStyle(PaperPalette.accent(scheme))
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("\(Int(r.temperatureC.rounded()))°C · \(r.kind.title)")
                                     .font(.title3.bold().monospacedDigit())
@@ -239,6 +266,11 @@ private struct WeatherDetailSheet: View {
                             Button("刷新") { Task { await weather.refresh(force: true) } }
                                 .font(.caption.weight(.bold))
                                 .disabled(weather.loading)
+                        }
+                        if !weather.statusNote.isEmpty && weather.statusNote != "已更新" {
+                            Text(weather.statusNote)
+                                .font(.caption)
+                                .foregroundStyle(PaperPalette.accent(scheme))
                         }
                         Text("更新于 \(r.updatedAt, format: .dateTime.hour().minute()) · 纯系统定位/手动选城，绝不走 IP 定位")
                             .font(.caption2)
@@ -256,21 +288,22 @@ private struct WeatherDetailSheet: View {
                                         .font(.caption.weight(.semibold).monospacedDigit())
                                         .frame(width: 42, alignment: .leading)
                                     Image(systemName: day.kind.symbol)
-                                        .foregroundStyle(PaperPalette.blueInk)
+                                        .foregroundStyle(PaperPalette.blueInk(scheme))
                                         .frame(width: 22)
                                     Text("\(Int(day.minTempC.rounded()))°")
                                         .font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                         .frame(width: 30, alignment: .trailing)
                                     GeometryReader { geo in
-                                        let left = CGFloat((day.minTempC - minAll) / span) * geo.size.width
-                                        let width = max(8, CGFloat((day.maxTempC - day.minTempC) / span) * geo.size.width)
+                                        let barWidth = min(geo.size.width, max(8, CGFloat((day.maxTempC - day.minTempC) / span) * geo.size.width))
+                                        let rawLeft = CGFloat((day.minTempC - minAll) / span) * geo.size.width
+                                        let clampedLeft = min(max(0, rawLeft), max(0, geo.size.width - barWidth))
                                         ZStack(alignment: .leading) {
                                             Capsule().fill(.secondary.opacity(0.14))
                                             Capsule()
                                                 .fill(LinearGradient(colors: [Ink.blue, PaperPalette.vermilion], startPoint: .leading, endPoint: .trailing))
-                                                .frame(width: width)
-                                                .offset(x: left)
+                                                .frame(width: barWidth)
+                                                .offset(x: clampedLeft)
                                         }
                                     }
                                     .frame(height: 6)
@@ -289,14 +322,14 @@ private struct WeatherDetailSheet: View {
                     }
                 }
 
-                Section("9 种天光氛围预览") {
+                Section("9 种天光氛围预览（Metal 水波着色器）") {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             Button("跟随实时") { weather.previewKind = nil }
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 10).padding(.vertical, 6)
-                                .background(weather.previewKind == nil ? PaperPalette.vermilion.opacity(0.18) : Color.secondary.opacity(0.1), in: Capsule())
-                                .foregroundStyle(weather.previewKind == nil ? PaperPalette.vermilion : .primary)
+                                .background(weather.previewKind == nil ? PaperPalette.accent(scheme).opacity(0.18) : Color.secondary.opacity(0.1), in: Capsule())
+                                .foregroundStyle(weather.previewKind == nil ? PaperPalette.accent(scheme) : .primary)
                             ForEach(SkyWeatherKind.allCases) { kind in
                                 Button {
                                     weather.previewKind = kind
@@ -307,8 +340,8 @@ private struct WeatherDetailSheet: View {
                                     }
                                     .font(.caption.weight(.semibold))
                                     .padding(.horizontal, 10).padding(.vertical, 6)
-                                    .background(weather.previewKind == kind ? PaperPalette.vermilion.opacity(0.18) : Color.secondary.opacity(0.1), in: Capsule())
-                                    .foregroundStyle(weather.previewKind == kind ? PaperPalette.vermilion : .primary)
+                                    .background(weather.previewKind == kind ? PaperPalette.accent(scheme).opacity(0.18) : Color.secondary.opacity(0.1), in: Capsule())
+                                    .foregroundStyle(weather.previewKind == kind ? PaperPalette.accent(scheme) : .primary)
                                 }
                             }
                         }
@@ -316,7 +349,7 @@ private struct WeatherDetailSheet: View {
                     .buttonStyle(.plain)
                 }
 
-                Section("定位方式与离线 110+ 城市搜索") {
+                Section("定位方式与离线 110 城搜索") {
                     Button {
                         Task { await weather.useSystemGPS() }
                     } label: {
@@ -332,7 +365,7 @@ private struct WeatherDetailSheet: View {
                                 Text(city.region).font(.caption).foregroundStyle(.secondary)
                                 Spacer()
                                 if weather.selectedCity?.id == city.id {
-                                    Image(systemName: "checkmark").foregroundStyle(PaperPalette.vermilion)
+                                    Image(systemName: "checkmark").foregroundStyle(PaperPalette.accent(scheme))
                                 }
                             }
                         }
@@ -342,7 +375,7 @@ private struct WeatherDetailSheet: View {
 
                 Section("开关") {
                     Toggle("允许日历天气联网（Open-Meteo）", isOn: $weatherEnabled)
-                    Toggle("启用「天光入池」水池天光着色", isOn: $weatherFXEnabled)
+                    Toggle("启用「天光入池」Metal 天光着色", isOn: $weatherFXEnabled)
                 }
             }
             .navigationTitle("天光入池天气")

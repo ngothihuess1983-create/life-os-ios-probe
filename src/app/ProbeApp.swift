@@ -97,61 +97,80 @@ final class LifeModel: ObservableObject {
         }
     }
 
+    private func localizeError(_ error: Error) -> String {
+        if let ledgerError = error as? LedgerError {
+            switch ledgerError {
+            case .missingRate: return "缺少对应外币汇率，请先在「钱包 → 右上角汇率」配置。"
+            case .overflow: return "金额超出安全计算上限，请检查输入数值。"
+            case .invalid: return "账单校验未通过（请检查账户是否存在或该期周期账单已入账）。"
+            }
+        }
+        return error.localizedDescription
+    }
+
+    /// Executes a local write. When `surfaceRootAlert` is false (sheet-driven edits), returns the localized error string
+    /// for inline display without colliding with `Root`'s `.alert`.
     @discardableResult
-    func apply(_ action: () throws -> Void) -> Bool {
+    func apply(surfaceRootAlert: Bool = true, _ action: () throws -> Void) -> String? {
         do {
             try action()
+            notice = nil
             reload(sync: true)
-            return true
-        } catch let ledgerError as LedgerError {
-            switch ledgerError {
-            case .missingRate: notice = "缺少对应外币汇率，请先在「钱包 → 右上角汇率」配置。"
-            case .overflow: notice = "金额超出安全计算上限，请检查输入数值。"
-            case .invalid: notice = "账单校验未通过（请检查账户是否存在或该期周期账单已入账）。"
-            }
-            reload()
-            return false
+            return nil
         } catch {
-            notice = error.localizedDescription
+            let msg = localizeError(error)
+            if surfaceRootAlert { notice = msg }
             reload()
-            return false
+            return msg
         }
     }
 
     @discardableResult
-    func saveAccount(_ account: LedgerAccount, replacing version: String?) -> Bool {
-        apply { _ = try db.save(.account(account), replacing: version) }
+    func saveAccount(_ account: LedgerAccount, replacing version: String?) -> String? {
+        apply(surfaceRootAlert: false) { _ = try db.save(.account(account), replacing: version) }
     }
 
     @discardableResult
-    func saveLedgerEntry(_ entry: LedgerEntry, replacing version: String?) -> Bool {
-        apply { _ = try db.save(.entry(entry), replacing: version) }
+    func saveLedgerEntry(_ entry: LedgerEntry, replacing version: String?) -> String? {
+        apply(surfaceRootAlert: false) { _ = try db.save(.entry(entry), replacing: version) }
     }
 
     @discardableResult
-    func voidLedgerEntry(_ entry: LedgerEntry, replacing version: String?) -> Bool {
+    func voidLedgerEntry(_ entry: LedgerEntry, replacing version: String?) -> String? {
         var voided = entry
         voided.voided = true
-        return apply { _ = try db.save(.entry(voided), replacing: version) }
+        return apply(surfaceRootAlert: false) { _ = try db.save(.entry(voided), replacing: version) }
     }
 
     @discardableResult
-    func saveRecurringRule(_ rule: RecurringRule, replacing version: String?) -> Bool {
-        apply { _ = try db.save(.recurring(rule), replacing: version) }
+    func saveRecurringRule(_ rule: RecurringRule, replacing version: String?) -> String? {
+        apply(surfaceRootAlert: false) { _ = try db.save(.recurring(rule), replacing: version) }
     }
 
-    @discardableResult
-    func saveFXRates(_ items: [(FXRate, String?)]) -> Bool {
-        guard !items.isEmpty else { return true }
-        return apply {
+    /// Commits FX rate updates one by one and returns every committed `(entityId, newVersion, rate)` so retry never loops on stale versions.
+    func saveFXRates(_ items: [(FXRate, String?)]) -> (committed: [(String, String, FXRate)], error: String?) {
+        guard !items.isEmpty else { return ([], nil) }
+        var done: [(String, String, FXRate)] = []
+        do {
             for (rate, version) in items {
-                _ = try db.save(.rate(rate), replacing: version)
+                let change = LedgerChange.rate(rate)
+                let newVer = try db.save(change, replacing: version)
+                done.append((change.entityId, newVer, rate))
             }
+            notice = nil
+            reload(sync: true)
+            return (done, nil)
+        } catch {
+            reload(sync: !done.isEmpty)
+            return (done, localizeError(error))
         }
     }
 
-    func setRecurringPaused(_ paused: Bool, ruleId: String, on day: String, in snapshot: LedgerSnapshot) {
-        apply { _ = try db.setPaused(paused, ruleId: ruleId, on: day, in: snapshot) }
+    @discardableResult
+    func setRecurringPaused(_ paused: Bool, ruleId: String, on day: String, in snapshot: LedgerSnapshot, surfaceRootAlert: Bool = false) -> String? {
+        apply(surfaceRootAlert: surfaceRootAlert) {
+            _ = try db.setPaused(paused, ruleId: ruleId, on: day, in: snapshot)
+        }
     }
 
     func settleRecurring(_ due: LedgerDue, in snapshot: LedgerSnapshot) {
@@ -179,16 +198,25 @@ final class LifeModel: ObservableObject {
         }
     }
 
+    /// Creates starter CNY accounts when no active account exists (handles all-archived wallets without ID collisions).
     func seedDefaultAccounts() {
-        guard ledger.accounts.isEmpty else { return }
-        let defaults: [LedgerAccount] = [
-            LedgerAccount(id: "acc-wechat", name: "微信钱包", kind: .ewallet, currency: .CNY, initialCents: 0, iconKey: "wechat", colorHex: "#2B7A4B", filmPeeled: false, archived: false, sortOrder: 0),
-            LedgerAccount(id: "acc-alipay", name: "支付宝", kind: .ewallet, currency: .CNY, initialCents: 0, iconKey: "alipay", colorHex: "#1E66C8", filmPeeled: false, archived: false, sortOrder: 1),
-            LedgerAccount(id: "acc-debit", name: "工资储蓄卡", kind: .debit, currency: .CNY, initialCents: 0, iconKey: "cmb", colorHex: "#B5382A", filmPeeled: false, archived: false, sortOrder: 2),
-            LedgerAccount(id: "acc-credit", name: "日常信用卡", kind: .credit, currency: .CNY, initialCents: 0, iconKey: "bocom", colorHex: "#223D73", filmPeeled: false, archived: false, sortOrder: 3)
+        guard ledger.accounts.allSatisfy(\.archived) else { return }
+        let existingIds = Set(ledger.accounts.map(\.id))
+        let baseOrder = ledger.accounts.count
+        let specs: [(String, String, AccountKind, String, String)] = [
+            ("acc-wechat", "微信钱包", .ewallet, "wechat", "#2B7A4B"),
+            ("acc-alipay", "支付宝", .ewallet, "alipay", "#1E66C8"),
+            ("acc-debit", "工资储蓄卡", .debit, "cmb", "#B5382A"),
+            ("acc-credit", "日常信用卡", .credit, "bocom", "#223D73")
         ]
         apply {
-            for acc in defaults {
+            for (idx, item) in specs.enumerated() {
+                let id = existingIds.contains(item.0) ? "\(item.0)-\(UUID().uuidString.prefix(6).lowercased())" : item.0
+                let acc = LedgerAccount(
+                    id: id, name: item.1, kind: item.2, currency: .CNY,
+                    initialCents: 0, iconKey: item.3, colorHex: item.4,
+                    filmPeeled: false, archived: false, sortOrder: baseOrder + idx
+                )
                 _ = try db.save(.account(acc), replacing: nil)
             }
         }
@@ -220,9 +248,13 @@ final class LifeModel: ObservableObject {
 
     func setQuickMood(_ score: Int, on date: Date, replacing existing: SyncEvent?) {
         apply {
-            try db.record(.mood, day: Day.key(date), fields: [
+            var fields: [String: JSONValue] = [
                 "score": .number(score), "source": .string("manual")
-            ], replacing: existing)
+            ]
+            if let existingNote = existing?.payload["note"] {
+                fields["note"] = existingNote
+            }
+            try db.record(.mood, day: Day.key(date), fields: fields, replacing: existing)
         }
     }
 
@@ -231,21 +263,34 @@ final class LifeModel: ObservableObject {
         if !force, let last = lastAutoHealthPullAt, Date().timeIntervalSince(last) < 300 {
             return
         }
+        guard !reading else { return }
         lastAutoHealthPullAt = Date()
         _ = await health(authorize: false)
+        #else
+        if force { reload(sync: true) }
         #endif
     }
 
     @discardableResult
     func health(authorize: Bool) async -> String {
         #if LIFEOS_FULL_TARGET && canImport(HealthKit)
-        guard !reading else { return "error" }
+        if reading {
+            guard authorize else { return "error" }
+            // Wait briefly for an in-flight background pull to finish before presenting the HealthKit auth sheet.
+            for _ in 0..<25 where reading {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            if reading { return "error" }
+        }
         reading = true
         defer { reading = false }
         healthStatus = "正在读取…"
         let (status, detail) = await HealthReader.pull(authorize: authorize)
         healthStatus = detail
-        reload(sync: authorize)
+        if authorize && status == "ok" {
+            UserDefaults.standard.set(true, forKey: "healthKitAuthorizedOnce")
+        }
+        reload(sync: authorize || status == "ok")
         return status
         #else
         return "unavailable"
@@ -267,12 +312,12 @@ private struct Root: View {
         .tint(Ink.seal)
         .fontDesign(.rounded)
         .sheet(item: $model.editor) { route in
-            Editor(route: route).overlay { curtain }
+            Editor(route: route).privacyCurtain()
         }
         .sheet(item: $model.ledgerEditor) { route in
-            LedgerEntryEditor(route: route).overlay { curtain }
+            LedgerEntryEditor(route: route).privacyCurtain()
         }
-        .overlay { curtain }
+        .privacyCurtain()
         .onChange(of: phase, initial: true) { _, value in model.activate(value == .active) }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
             if phase == .active { model.activate(true) }
@@ -282,15 +327,6 @@ private struct Root: View {
         .alert("Life OS", isPresented: Binding(get: { model.notice != nil }, set: { if !$0 { model.notice = nil } })) {
             Button("好") { model.notice = nil }
         } message: { Text(model.notice ?? "") }
-    }
-
-    @ViewBuilder private var curtain: some View {
-        if hidden && phase != .active {
-            ZStack {
-                Color(uiColor: .systemBackground).ignoresSafeArea()
-                Image(systemName: "lock").font(.largeTitle)
-            }
-        }
     }
 }
 
@@ -314,15 +350,23 @@ struct SettingsPage: View {
             } footer: {
                 Text("默认直接显示。打开后，系统下次刷新小组件时隐藏数字。")
             }
+            Section("账本工具与数据") {
+                NavigationLink { ImportBackupView() } label: {
+                    Label("导入 CSV 账单与本地备份", systemImage: "externaldrive.badge.checkmark")
+                }
+                NavigationLink { AIAssistantView() } label: {
+                    Label("多模型 AI 记账助手", systemImage: "sparkles")
+                }
+            }
             Section("联网与外观") {
                 Toggle("日历实时天气联网（Open-Meteo）", isOn: $weatherEnabled)
-                Toggle("日历「天光入池」天光着色", isOn: $weatherFXEnabled)
+                Toggle("日历「天光入池」Metal 天光着色", isOn: $weatherFXEnabled)
             }
             #if LIFEOS_FULL_TARGET && canImport(HealthKit)
             Section("Apple 健康") {
                 Button("授权并读取今天的健康数据") { Task { await model.health(authorize: true) } }
                 Text(model.healthStatus).foregroundStyle(.secondary)
-                Text("睡眠从昨晚 18 点起合并重叠时段。步数、活动千卡和锻炼分钟从今天零点累计。读不到的值保留未知。")
+                Text("睡眠从昨晚 18 点起合并重叠时段（含 Watch 分期）。步数、活动千卡、锻炼、站立、距离与心率从今天零点累计。读不到的值保留未知。")
                     .font(.caption)
             }
             #else

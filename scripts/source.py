@@ -5,6 +5,7 @@ import argparse
 import datetime
 import json
 import os
+import urllib.parse
 from pathlib import Path
 
 
@@ -56,7 +57,7 @@ def build_source(
                         "buildVersion": build_version,
                         "date": today_iso,
                         "localizedDescription": f"P1 ({flavor}) automated build.",
-                        "downloadURL": f"{base}/{ipa_path.name}",
+                        "downloadURL": f"{base}/{urllib.parse.quote(ipa_path.name)}",
                         "size": size_bytes,
                         "minOSVersion": "18.0",
                     }

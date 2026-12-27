@@ -9,9 +9,13 @@ struct StatusHome: View {
 
 struct LedgerHome: View {
     @EnvironmentObject private var model: LifeModel
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduce
     @State private var date = Date()
     @State private var focus: OverviewFocus = .dayExpense
     @State private var showRecurring = false
+    @State private var showAI = false
+    @State private var showImportBackup = false
 
     private var activeAccountCount: Int {
         model.ledger.accounts.filter { !$0.archived }.count
@@ -19,8 +23,12 @@ struct LedgerHome: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 20) {
+            VStack(spacing: 18) {
                 DateRuler(date: $date)
+
+                if Day.allowsYesterday(Date()) {
+                    midnightBanner
+                }
 
                 OverviewTicketFan(date: date, snapshot: model.ledger, focus: $focus)
 
@@ -46,6 +54,7 @@ struct LedgerHome: View {
 
                 OverviewDrawerView(
                     date: date,
+                    todayKey: model.today,
                     snapshot: model.ledger,
                     onEditEntry: { entry, expectedVersion in
                         model.ledgerEditor = LedgerEntryRoute(
@@ -66,7 +75,7 @@ struct LedgerHome: View {
                     onOpenRecurring: { showRecurring = true },
                     onSettleDue: { due, snap in model.settleRecurring(due, in: snap) },
                     onTogglePause: { rule, snap in
-                        model.setRecurringPaused(!rule.paused, ruleId: rule.id, on: model.today, in: snap)
+                        model.setRecurringPaused(!rule.paused, ruleId: rule.id, on: model.today, in: snap, surfaceRootAlert: true)
                     }
                 )
             }
@@ -89,33 +98,67 @@ struct LedgerHome: View {
                     }
                 }
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                HStack(spacing: 14) {
-                    NavigationLink {
-                        LedgerCalendarView()
-                    } label: {
-                        Image(systemName: "calendar")
-                            .accessibilityLabel("水池日历")
-                    }
-                    NavigationLink {
-                        MonthlyReportView()
-                    } label: {
-                        Image(systemName: "chart.pie")
-                            .accessibilityLabel("月报与支出去向")
-                    }
-                    Button {
-                        showRecurring = true
-                    } label: {
-                        Image(systemName: "calendar.badge.clock")
-                            .accessibilityLabel("周期账单")
-                    }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                NavigationLink {
+                    LedgerCalendarView()
+                } label: {
+                    Image(systemName: "calendar")
+                        .accessibilityLabel("水池日历")
+                }
+                NavigationLink {
+                    MonthlyReportView()
+                } label: {
+                    Image(systemName: "chart.pie")
+                        .accessibilityLabel("月报与支出去向")
+                }
+                Menu {
+                    Button("周期账单", systemImage: "calendar.badge.clock") { showRecurring = true }
+                    Button("AI 记账助手", systemImage: "sparkles") { showAI = true }
+                    Button("导入 CSV 与本地备份", systemImage: "externaldrive.badge.checkmark") { showImportBackup = true }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .accessibilityLabel("更多账本工具")
                 }
             }
         }
+        .navigationDestination(isPresented: $showAI) {
+            AIAssistantView()
+        }
+        .navigationDestination(isPresented: $showImportBackup) {
+            ImportBackupView()
+        }
         .sheet(isPresented: $showRecurring) {
-            RecurringManagerSheet()
+            RecurringManagerSheet().privacyCurtain()
         }
         .onChange(of: model.today) { old, _ in if Day.key(date) == old { date = Date() } }
+    }
+
+    private var midnightBanner: some View {
+        let cal = Day.calendar()
+        let isToday = cal.isDateInToday(date)
+        let isYesterday = cal.isDateInYesterday(date)
+        let text = isToday ? "凌晨时段 · 当前记账默认归属今天" : (isYesterday ? "凌晨时段 · 当前记账归属昨天" : "凌晨时段 · 当前查看 \(Day.key(date))")
+        return HStack(spacing: 8) {
+            Image(systemName: "moon.zzz")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(PaperPalette.accent(scheme))
+            Text(text)
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            Spacer()
+            Button(isToday ? "改算昨天" : "切回今天") {
+                withAnimation(reduce ? nil : .snappy) {
+                    date = isToday ? Day.offset(-1, from: Date()) : Date()
+                }
+            }
+            .font(.caption.weight(.bold))
+            .foregroundStyle(PaperPalette.accent(scheme))
+            .layoutPriority(1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }
 

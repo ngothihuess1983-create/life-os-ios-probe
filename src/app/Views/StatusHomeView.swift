@@ -52,7 +52,8 @@ enum StatusFormat {
         let h = minutes / 60
         let m = minutes % 60
         if h == 0 { return "\(m)m" }
-        return String(format: "%dh%02dm", h, m)
+        let padded = m < 10 ? "0\(m)" : "\(m)"
+        return "\(h)h\(padded)m"
     }
 
     static func moodLabel(_ score: Int?) -> String {
@@ -78,10 +79,12 @@ struct StatusHomeView: View {
     @State private var date = Date()
     @State private var focus: StatusFocus = .health
     @State private var fanned = false
-    @State private var dragX: CGFloat = 0
+    @GestureState private var dragX: CGFloat = 0
     @State private var smokeTick = 0
     @State private var stampTick = 0
     @State private var stampToUndo: SyncEvent?
+    @State private var pendingStampKeys: Set<String> = []
+    @State private var moodBusy = false
 
     private var dayKey: String { Day.key(date) }
     private var dayEvents: [SyncEvent] { model.journal.byDay[dayKey] ?? [] }
@@ -113,7 +116,6 @@ struct StatusHomeView: View {
         let idx = all.firstIndex(of: focus) ?? 0
         withAnimation(reduce ? nil : .spring(duration: 0.36, bounce: 0.2)) {
             focus = all[(idx + delta + all.count) % all.count]
-            dragX = 0
         }
     }
 
@@ -177,6 +179,10 @@ struct StatusHomeView: View {
         .onChange(of: model.today) { old, _ in
             if Day.key(date) == old { date = Date() }
         }
+        .onChange(of: model.journal.records.count) { _, _ in
+            pendingStampKeys.removeAll()
+            moodBusy = false
+        }
         .confirmationDialog("已盖下这个印记", isPresented: Binding(
             get: { stampToUndo != nil },
             set: { if !$0 { stampToUndo = nil } }
@@ -195,13 +201,20 @@ struct StatusHomeView: View {
     }
 
     private var midnightBanner: some View {
-        let isToday = Day.calendar().isDateInToday(date)
+        let cal = Day.calendar()
+        let isToday = cal.isDateInToday(date)
+        let isYesterday = cal.isDateInYesterday(date)
+        let text: String = isToday
+            ? "凌晨时段 · 当前默认归属今天"
+            : (isYesterday ? "凌晨时段 · 当前已归属昨天 (\(dayKey))" : "凌晨时段 · 当前查看 \(dayKey)")
         return HStack(spacing: 8) {
             Image(systemName: "moon.zzz")
                 .font(.caption.weight(.bold))
-                .foregroundStyle(PaperPalette.vermilion)
-            Text(isToday ? "凌晨时段 · 当前默认归属今天" : "凌晨时段 · 当前已归属昨天 (\(dayKey))")
+                .foregroundStyle(PaperPalette.accent(scheme))
+            Text(text)
                 .font(.caption.weight(.medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
             Spacer()
             Button(isToday ? "改算昨天" : "切回今天") {
                 withAnimation(reduce ? nil : .snappy) {
@@ -209,7 +222,8 @@ struct StatusHomeView: View {
                 }
             }
             .font(.caption.weight(.bold))
-            .foregroundStyle(PaperPalette.vermilion)
+            .foregroundStyle(PaperPalette.accent(scheme))
+            .layoutPriority(1)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
@@ -222,26 +236,21 @@ struct StatusHomeView: View {
             HStack(spacing: 10) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(PaperPalette.vermilion.opacity(0.14))
+                        .fill(PaperPalette.accent(scheme).opacity(0.14))
                         .frame(width: 40, height: 40)
                     Image(systemName: "heart.fill")
-                        .foregroundStyle(PaperPalette.vermilion)
+                        .foregroundStyle(PaperPalette.accent(scheme))
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text("自动同步 Apple 健康与 Watch")
                         .font(.subheadline.weight(.bold))
-                    Text("只读睡眠、步数、活动千卡与锻炼分钟，以后回到前台自动更新。")
+                    Text("只读睡眠分期、步数、活动千卡、锻炼、站立与心率，回到前台自动更新。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
             Button {
-                Task {
-                    let result = await model.health(authorize: true)
-                    if result == "ok" {
-                        healthAuthorizedOnce = true
-                    }
-                }
+                Task { _ = await model.health(authorize: true) }
             } label: {
                 Label("连接 Apple 健康", systemImage: "checkmark.shield")
                     .font(.subheadline.weight(.bold))
@@ -275,45 +284,42 @@ struct StatusHomeView: View {
 
         return VStack(spacing: 14) {
             GeometryReader { geo in
-                let fanShift = min(22, max(12, geo.size.width * 0.055))
-                let sideInset = min(34, max(22, geo.size.width * 0.085))
-                let cardWidth = max(210, geo.size.width - sideInset * 2)
+                let fanShift = min(18, max(10, geo.size.width * 0.045))
+                let sideInset = max(34, geo.size.width * 0.095)
+                let cardWidth = max(204, geo.size.width - sideInset * 2)
 
                 ZStack {
                     StatusBackCard(title: left.title, value: left.value, tint: left.tint)
-                        .frame(width: cardWidth, height: 244)
-                        .rotationEffect(.degrees(fanned ? -10 : 0), anchor: .bottom)
+                        .frame(width: cardWidth, height: 242)
+                        .rotationEffect(.degrees(fanned ? -7 : 0), anchor: .bottom)
                         .offset(x: (fanned ? -fanShift : 0) + dragX * 0.22, y: 10)
                         .onTapGesture { shiftFocus(-1) }
 
                     StatusBackCard(title: right.title, value: right.value, tint: right.tint)
-                        .frame(width: cardWidth, height: 244)
-                        .rotationEffect(.degrees(fanned ? 10 : 0), anchor: .bottom)
+                        .frame(width: cardWidth, height: 242)
+                        .rotationEffect(.degrees(fanned ? 7 : 0), anchor: .bottom)
                         .offset(x: (fanned ? fanShift : 0) + dragX * 0.22, y: 10)
                         .onTapGesture { shiftFocus(1) }
 
                     activeStatusCard
                         .frame(width: cardWidth, height: 256)
                         .offset(x: dragX)
-                        .rotationEffect(.degrees(Double(dragX) * 0.035), anchor: .bottom)
+                        .rotationEffect(.degrees(Double(dragX) * 0.03), anchor: .bottom)
                         .simultaneousGesture(
                             DragGesture(minimumDistance: 22)
-                                .onChanged { value in
+                                .updating($dragX) { value, state, _ in
                                     if abs(value.translation.width) > abs(value.translation.height) * 1.4 {
-                                        dragX = max(-72, min(72, value.translation.width * 0.65))
+                                        state = max(-68, min(68, value.translation.width * 0.65))
                                     }
                                 }
                                 .onEnded { value in
                                     if abs(value.translation.width) > abs(value.translation.height) * 1.2 {
                                         if value.translation.width < -42 {
                                             shiftFocus(1)
-                                            return
                                         } else if value.translation.width > 42 {
                                             shiftFocus(-1)
-                                            return
                                         }
                                     }
-                                    withAnimation(reduce ? nil : .spring(duration: 0.3, bounce: 0.2)) { dragX = 0 }
                                 }
                         )
                 }
@@ -332,10 +338,12 @@ struct StatusHomeView: View {
                     } label: {
                         Text(item.title)
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
-                            .background(item == focus ? PaperPalette.vermilion.opacity(0.16) : .clear, in: Capsule())
-                            .foregroundStyle(item == focus ? PaperPalette.vermilion : .secondary)
+                            .background(item == focus ? PaperPalette.accent(scheme).opacity(0.16) : .clear, in: Capsule())
+                            .foregroundStyle(item == focus ? PaperPalette.accent(scheme) : .secondary)
                     }
                     .buttonStyle(.plain)
                 }
@@ -367,7 +375,7 @@ struct StatusHomeView: View {
                         .font(.caption2.bold()).tracking(1.1)
                         .padding(.horizontal, 7).padding(.vertical, 4)
                         .overlay(RoundedRectangle(cornerRadius: 4).stroke(lineWidth: 1.4))
-                        .foregroundStyle(PaperPalette.blueInk)
+                        .foregroundStyle(PaperPalette.blueInk(scheme))
                         .rotationEffect(.degrees(10))
                         .padding(18)
                         .accessibilityHidden(true)
@@ -391,7 +399,7 @@ struct StatusHomeView: View {
                         .font(.caption2.bold()).tracking(1.1)
                         .padding(.horizontal, 7).padding(.vertical, 4)
                         .overlay(RoundedRectangle(cornerRadius: 4).stroke(lineWidth: 1.4))
-                        .foregroundStyle(Ink.seal)
+                        .foregroundStyle(PaperPalette.accent(scheme))
                         .rotationEffect(.degrees(10))
                         .padding(18)
                         .accessibilityHidden(true)
@@ -415,7 +423,7 @@ struct StatusHomeView: View {
                         .font(.caption2.bold()).tracking(1.1)
                         .padding(.horizontal, 7).padding(.vertical, 4)
                         .overlay(RoundedRectangle(cornerRadius: 4).stroke(lineWidth: 1.4))
-                        .foregroundStyle(PaperPalette.sageInk)
+                        .foregroundStyle(PaperPalette.sageInk(scheme))
                         .rotationEffect(.degrees(-9))
                         .padding(18)
                         .accessibilityHidden(true)
@@ -458,12 +466,13 @@ struct StatusHomeView: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 8)], spacing: 8) {
                 ForEach(LifeStampCatalog.presets) { preset in
                     let existing = matchingStampEvent(for: preset)
-                    let stamped = existing != nil
-                    let tint = PaperPalette.color(hex: preset.tintHex)
+                    let stamped = existing != nil || pendingStampKeys.contains(preset.key)
+                    let tint = PaperPalette.adaptiveTint(hex: preset.tintHex, scheme: scheme)
                     Button {
                         if let existing {
                             stampToUndo = existing
-                        } else {
+                        } else if !pendingStampKeys.contains(preset.key) {
+                            pendingStampKeys.insert(preset.key)
                             stampTick += 1
                             model.addLifeStamp(preset, on: date)
                         }
@@ -479,7 +488,7 @@ struct StatusHomeView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 9)
                         .background(
-                            stamped ? tint.opacity(0.16) : PaperPalette.cardSurface(scheme),
+                            stamped ? tint.opacity(0.18) : PaperPalette.cardSurface(scheme),
                             in: RoundedRectangle(cornerRadius: 13, style: .continuous)
                         )
                         .overlay(
@@ -511,25 +520,38 @@ struct StatusHomeView: View {
 
             Divider().opacity(0.3)
 
-            // Calm 1-5 mood selector strip
-            HStack(spacing: 8) {
-                Text("今日心情")
-                    .font(.caption.weight(.bold))
+            // Calm 1-5 mood selector strip with direct link to Mood detail & trends
+            HStack(spacing: 6) {
+                NavigationLink {
+                    Detail(fact: .mood, date: date)
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("今日心情")
+                            .font(.caption.weight(.bold))
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                    }
                     .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+
                 Spacer()
                 ForEach(1...5, id: \.self) { score in
                     let active = moodScore == score
                     Button {
+                        guard !moodBusy, moodScore != score else { return }
+                        moodBusy = true
                         stampTick += 1
                         model.setQuickMood(score, on: date, replacing: latestMoodEvent)
                     } label: {
                         Text("\(score)")
                             .font(.subheadline.weight(.bold).monospacedDigit())
                             .frame(width: 34, height: 32)
-                            .background(active ? PaperPalette.vermilion : PaperPalette.cardSurface(scheme), in: Circle())
+                            .background(active ? PaperPalette.accent(scheme) : PaperPalette.cardSurface(scheme), in: Circle())
                             .foregroundStyle(active ? .white : Color.primary)
                     }
                     .buttonStyle(.plain)
+                    .disabled(moodBusy)
                     .accessibilityLabel("心情 \(score) 分")
                 }
             }
@@ -550,9 +572,9 @@ private struct StatusBackCard: View {
         ZStack(alignment: .top) {
             TicketStock(tint: tint)
             HStack {
-                Text(title).font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+                Text(title).font(.caption2.weight(.bold)).foregroundStyle(.secondary).lineLimit(1)
                 Spacer()
-                Text(value).font(.caption2.weight(.bold).monospacedDigit()).foregroundStyle(.secondary)
+                Text(value).font(.caption2.weight(.bold).monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
             }
             .padding(.horizontal, 18)
             .padding(.top, 12)

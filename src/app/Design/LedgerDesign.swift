@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import ImageIO
 
 enum PaperPalette {
     static let canvasLight = Color(red: 0.953, green: 0.929, blue: 0.902) // #F3EDE6
@@ -8,10 +9,25 @@ enum PaperPalette {
     static let sage = Color(red: 0.843, green: 0.906, blue: 0.808)        // #D7E7CE
     static let apricot = Color(red: 0.957, green: 0.882, blue: 0.824)     // #F4E1D2
     static let vermilion = Color(red: 0.863, green: 0.404, blue: 0.247)   // #DC673F
+    static let vermilionDark = Color(red: 0.933, green: 0.506, blue: 0.349) // #EE8159
     static let espresso = Color(red: 0.149, green: 0.125, blue: 0.114)    // #26201D
     static let mutedInk = Color(red: 0.435, green: 0.396, blue: 0.369)
     static let sageInk = Color(red: 0.216, green: 0.471, blue: 0.302)
+    static let sageInkDark = Color(red: 0.490, green: 0.812, blue: 0.592) // >=5.5:1 on #252321
     static let blueInk = Color(red: 0.220, green: 0.388, blue: 0.620)
+    static let blueInkDark = Color(red: 0.541, green: 0.725, blue: 0.969) // >=5.5:1 on #252321
+
+    static func accent(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? vermilionDark : vermilion
+    }
+
+    static func sageInk(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? sageInkDark : sageInk
+    }
+
+    static func blueInk(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? blueInkDark : blueInk
+    }
 
     static func cardSurface(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color(red: 0.145, green: 0.137, blue: 0.129) : creamLight
@@ -40,10 +56,47 @@ enum PaperPalette {
         return Color(red: r, green: g, blue: b)
     }
 
+    /// Adaptive high-contrast ink derived from a brand hex (lightens dark hues in Dark Mode for >=4.5:1 WCAG AA).
+    static func adaptiveTint(hex: String, scheme: ColorScheme) -> Color {
+        let (r, g, b) = rgb(hex: hex)
+        if scheme != .dark { return Color(red: r, green: g, blue: b) }
+        let lum = 0.299 * r + 0.587 * g + 0.114 * b
+        if lum >= 0.55 { return Color(red: r, green: g, blue: b) }
+        let lift = 0.52
+        return Color(
+            red: min(1.0, r + (1.0 - r) * lift),
+            green: min(1.0, g + (1.0 - g) * lift),
+            blue: min(1.0, b + (1.0 - b) * lift)
+        )
+    }
+
     /// Relative luminance check so pale/white wallet cards automatically use crisp dark ink.
     static func isLight(hex: String) -> Bool {
         let (r, g, b) = rgb(hex: hex)
         return (0.299 * r + 0.587 * g + 0.114 * b) > 0.68
+    }
+}
+
+/// Reusable privacy curtain overlay for every sheet & root container when `privateMode` is enabled.
+private struct PrivacyCurtainModifier: ViewModifier {
+    @Environment(\.scenePhase) private var phase
+    @AppStorage("privateMode") private var hidden = false
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            if hidden && phase != .active {
+                ZStack {
+                    Color(uiColor: .systemBackground).ignoresSafeArea()
+                    Image(systemName: "lock").font(.largeTitle)
+                }
+            }
+        }
+    }
+}
+
+extension View {
+    func privacyCurtain() -> some View {
+        modifier(PrivacyCurtainModifier())
     }
 }
 
@@ -284,19 +337,19 @@ enum BrandCatalog {
     ]
 
     static let merchantPresets: [BrandPreset] = [
+        BrandPreset(key: "jddelivery", name: "京东外卖", monogram: "京", symbol: "bicycle", colorHex: "#C1272D", defaultKind: .ewallet, keywords: ["京东外卖", "京东秒送", "秒送", "达达"]),
         BrandPreset(key: "luckin", name: "瑞幸咖啡", monogram: "瑞", symbol: "cup.and.saucer.fill", colorHex: "#22397A", defaultKind: .ewallet, keywords: ["瑞幸", "luckin"]),
         BrandPreset(key: "chagee", name: "霸王茶姬", monogram: "茶", symbol: "leaf.fill", colorHex: "#A6342A", defaultKind: .ewallet, keywords: ["霸王茶姬", "茶姬", "chagee"]),
         BrandPreset(key: "starbucks", name: "星巴克", monogram: "星", symbol: "cup.and.saucer.fill", colorHex: "#1E5B3E", defaultKind: .ewallet, keywords: ["星巴克", "starbucks"]),
-        BrandPreset(key: "meituan", name: "美团", monogram: "美", symbol: "bag.fill", colorHex: "#C78D1A", defaultKind: .ewallet, keywords: ["美团", "外卖", "meituan"]),
+        BrandPreset(key: "meituan", name: "美团", monogram: "美", symbol: "bag.fill", colorHex: "#C78D1A", defaultKind: .ewallet, keywords: ["美团", "meituan"]),
         BrandPreset(key: "eleme", name: "饿了么", monogram: "饿", symbol: "takeoutbag.and.cup.and.straw.fill", colorHex: "#1F74C9", defaultKind: .ewallet, keywords: ["饿了么", "淘宝闪购", "eleme"]),
-        BrandPreset(key: "jddelivery", name: "京东外卖", monogram: "京", symbol: "bicycle", colorHex: "#C1272D", defaultKind: .ewallet, keywords: ["京东外卖", "秒送", "达达"]),
-        BrandPreset(key: "jd", name: "京东", monogram: "京", symbol: "shippingbox.fill", colorHex: "#B82925", defaultKind: .ewallet, keywords: ["京东", "jd"]),
-        BrandPreset(key: "taobao", name: "淘宝", monogram: "淘", symbol: "cart.fill", colorHex: "#D45724", defaultKind: .ewallet, keywords: ["淘宝", "天猫", "taobao"]),
+        BrandPreset(key: "jd", name: "京东", monogram: "京", symbol: "shippingbox.fill", colorHex: "#B82925", defaultKind: .ewallet, keywords: ["京东", "jd.com", "jd"]),
+        BrandPreset(key: "taobao", name: "淘宝", monogram: "淘", symbol: "cart.fill", colorHex: "#D45724", defaultKind: .ewallet, keywords: ["淘宝", "天猫", "taobao", "tmall"]),
         BrandPreset(key: "lawson", name: "罗森", monogram: "罗", symbol: "storefront.fill", colorHex: "#2464A6", defaultKind: .ewallet, keywords: ["罗森", "lawson"]),
-        BrandPreset(key: "seven", name: "7-Eleven", monogram: "7", symbol: "storefront.fill", colorHex: "#C54524", defaultKind: .ewallet, keywords: ["7-11", "711", "seven"]),
-        BrandPreset(key: "mcd", name: "麦当劳", monogram: "麦", symbol: "fork.knife", colorHex: "#B83424", defaultKind: .ewallet, keywords: ["麦当劳", "金拱门", "mcd"]),
-        BrandPreset(key: "didi", name: "滴滴出行", monogram: "滴", symbol: "car.fill", colorHex: "#CE6423", defaultKind: .ewallet, keywords: ["滴滴", "打车", "didi"]),
-        BrandPreset(key: "steam", name: "Steam", monogram: "S", symbol: "gamecontroller.fill", colorHex: "#2A3E59", defaultKind: .ewallet, keywords: ["steam", "游戏"]),
+        BrandPreset(key: "seven", name: "7-Eleven", monogram: "7", symbol: "storefront.fill", colorHex: "#C54524", defaultKind: .ewallet, keywords: ["7-eleven", "7-11", "711", "赛文"]),
+        BrandPreset(key: "mcd", name: "麦当劳", monogram: "麦", symbol: "fork.knife", colorHex: "#B83424", defaultKind: .ewallet, keywords: ["麦当劳", "金拱门", "mcdonald", "mcd"]),
+        BrandPreset(key: "didi", name: "滴滴出行", monogram: "滴", symbol: "car.fill", colorHex: "#CE6423", defaultKind: .ewallet, keywords: ["滴滴", "didi"]),
+        BrandPreset(key: "steam", name: "Steam", monogram: "S", symbol: "gamecontroller.fill", colorHex: "#2A3E59", defaultKind: .ewallet, keywords: ["steam", "valve"]),
         BrandPreset(key: "apple", name: "Apple", monogram: "A", symbol: "apple.logo", colorHex: "#363330", defaultKind: .ewallet, keywords: ["apple", "icloud", "app store"])
     ]
 
@@ -318,6 +371,12 @@ enum BrandCatalog {
         "#4A5D7A", "#6B4E71", "#2A6A46", "#C95528", "#EAE4DC"
     ]
 
+    static func categoryIcon(for name: String) -> String {
+        expenseCategories.first { $0.name == name }?.icon
+            ?? incomeCategories.first { $0.name == name }?.icon
+            ?? "tag.fill"
+    }
+
     static func searchBanks(_ query: String) -> [BrandPreset] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return bankPresets }
@@ -328,12 +387,22 @@ enum BrandCatalog {
         }
     }
 
+    /// Strict forward-only merchant matching: requires input text to contain full brand name or keyword
+    /// (with word-boundary checks for short ASCII tokens so 1-char OCR noise like "7"/"A"/"茶" never false-matches).
     static func matchMerchant(_ text: String) -> BrandPreset? {
         let q = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return nil }
+        guard q.count >= 2 else { return nil }
         return merchantPresets.first { preset in
-            preset.name.lowercased().contains(q) || q.contains(preset.name.lowercased())
-                || preset.keywords.contains { q.contains($0.lowercased()) }
+            if q.contains(preset.name.lowercased()) { return true }
+            return preset.keywords.contains { kw in
+                let token = kw.lowercased()
+                let isShortASCII = token.count <= 3 && token.allSatisfy(\.isASCII)
+                if isShortASCII {
+                    let pattern = "(?<![a-z0-9])" + NSRegularExpression.escapedPattern(for: token) + "(?![a-z0-9])"
+                    return q.range(of: pattern, options: .regularExpression) != nil
+                }
+                return q.contains(token)
+            }
         }
     }
 
@@ -343,43 +412,84 @@ enum BrandCatalog {
     }
 }
 
-/// Local-only photo storage for account card avatars (never uploaded to Hub or backed up to iCloud).
+/// Local-only photo storage for account card avatars (downscaled <=256px, NSCache-backed, never uploaded or backed up to iCloud).
 enum AccountPhotoStore {
+    private final class CacheHolder: @unchecked Sendable {
+        let cache = NSCache<NSString, UIImage>()
+        init() { cache.countLimit = 48 }
+    }
+    private static let holder = CacheHolder()
+
     static func directory() throws -> URL {
         let appSupport = try FileManager.default.url(
             for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
         )
         var dir = appSupport.appendingPathComponent("LifeOS/AccountPhotos", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? dir.setResourceValues(values)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? dir.setResourceValues(values)
+        }
         return dir
     }
 
-    static func save(_ data: Data, accountId: String) throws -> String {
-        let dir = try directory()
-        let filename = "\(accountId)-\(UUID().uuidString.prefix(8)).jpg"
-        let url = dir.appendingPathComponent(filename, isDirectory: false)
-        let output: Data
-        if let image = UIImage(data: data), let jpeg = image.jpegData(compressionQuality: 0.82) {
-            output = jpeg
-        } else {
-            output = data
-        }
-        try output.write(to: url, options: .atomic)
-        return filename
+    static func saveDownscaled(_ data: Data, accountId: String) async throws -> String {
+        try await Task.detached(priority: .userInitiated) {
+            let dir = try directory()
+            let filename = "\(accountId)-\(UUID().uuidString.prefix(8)).jpg"
+            var url = dir.appendingPathComponent(filename, isDirectory: false)
+            let output: Data
+            if let src = CGImageSourceCreateWithData(data as CFData, nil),
+               let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 256
+               ] as CFDictionary),
+               let jpeg = UIImage(cgImage: thumb).jpegData(compressionQuality: 0.82) {
+                output = jpeg
+                holder.cache.setObject(UIImage(cgImage: thumb), forKey: filename as NSString)
+            } else if let img = UIImage(data: data), let jpeg = img.jpegData(compressionQuality: 0.78) {
+                output = jpeg
+                holder.cache.setObject(img, forKey: filename as NSString)
+            } else {
+                throw JournalError.invalid
+            }
+            try output.write(to: url, options: .atomic)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? url.setResourceValues(values)
+            return filename
+        }.value
     }
 
-    static func loadImage(named filename: String?) -> UIImage? {
-        guard let filename, !filename.isEmpty, let dir = try? directory() else { return nil }
+    static func cachedImage(named filename: String?) -> UIImage? {
+        guard let filename, !filename.isEmpty else { return nil }
+        return holder.cache.object(forKey: filename as NSString)
+    }
+
+    static func loadImageAsync(named filename: String?) async -> UIImage? {
+        guard let filename, !filename.isEmpty else { return nil }
+        if let hit = holder.cache.object(forKey: filename as NSString) { return hit }
+        return await Task.detached(priority: .utility) {
+            guard let dir = try? directory() else { return nil }
+            let url = dir.appendingPathComponent(filename, isDirectory: false)
+            guard let data = try? Data(contentsOf: url), let img = UIImage(data: data) else { return nil }
+            holder.cache.setObject(img, forKey: filename as NSString)
+            return img
+        }.value
+    }
+
+    static func remove(named filename: String?) {
+        guard let filename, !filename.isEmpty else { return }
+        holder.cache.removeObject(forKey: filename as NSString)
+        guard let dir = try? directory() else { return }
         let url = dir.appendingPathComponent(filename, isDirectory: false)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return UIImage(data: data)
+        try? FileManager.default.removeItem(at: url)
     }
 }
 
-/// Horizontal receipt stub shape with semicircular notches on both edges.
+/// Horizontal receipt stub shape with semicircular notches aligned with the footer tear perforation.
 struct StubCardShape: Shape {
     var cornerRadius: CGFloat = 16
     var notchRadius: CGFloat = 6.5
@@ -387,7 +497,7 @@ struct StubCardShape: Shape {
     func path(in rect: CGRect) -> Path {
         let w = rect.width, h = rect.height
         let r = min(cornerRadius, min(w, h) * 0.25)
-        let midY = h * 0.60
+        let midY = max(r + notchRadius, h - 30)
         let nr = min(notchRadius, h * 0.14)
         var p = Path()
         p.move(to: CGPoint(x: r, y: 0))
@@ -410,7 +520,7 @@ struct StubCardShape: Shape {
     }
 }
 
-/// Tactile notched receipt stub for a single `LedgerEntry`, including cross-currency target display.
+/// Tactile notched receipt stub for a single `LedgerEntry`, including dark-mode contrast and cross-currency display.
 struct ReceiptStubCard: View {
     let entry: LedgerEntry
     let accountName: String
@@ -424,9 +534,9 @@ struct ReceiptStubCard: View {
 
     private var sealColor: Color {
         switch entry.type {
-        case .expense: PaperPalette.vermilion
-        case .income: PaperPalette.sageInk
-        case .transfer, .repayment: PaperPalette.blueInk
+        case .expense: PaperPalette.accent(scheme)
+        case .income: PaperPalette.sageInk(scheme)
+        case .transfer, .repayment: PaperPalette.blueInk(scheme)
         }
     }
 
@@ -465,15 +575,19 @@ struct ReceiptStubCard: View {
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(brand.map { PaperPalette.color(hex: $0.colorHex).opacity(0.16) } ?? sealColor.opacity(0.14))
-                            .frame(width: 40, height: 40)
                         if let brand {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .fill(PaperPalette.color(hex: brand.colorHex))
+                                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(.black.opacity(0.08), lineWidth: 0.7))
+                                .frame(width: 40, height: 40)
                             Text(brand.monogram)
                                 .font(.system(size: 16, weight: .bold, design: .rounded))
-                                .foregroundStyle(PaperPalette.color(hex: brand.colorHex))
+                                .foregroundStyle(PaperPalette.isLight(hex: brand.colorHex) ? PaperPalette.espresso : .white)
                         } else {
-                            Image(systemName: entry.type == .transfer ? "arrow.left.arrow.right" : (entry.type == .repayment ? "creditcard.and.123" : "ticket"))
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .fill(sealColor.opacity(0.16))
+                                .frame(width: 40, height: 40)
+                            Image(systemName: entry.type == .transfer ? "arrow.left.arrow.right" : (entry.type == .repayment ? "creditcard.and.123" : BrandCatalog.categoryIcon(for: entry.category)))
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(sealColor)
                         }
@@ -493,8 +607,8 @@ struct ReceiptStubCard: View {
                                 Text("OCR")
                                     .font(.system(size: 9, weight: .bold, design: .rounded))
                                     .padding(.horizontal, 4).padding(.vertical, 1)
-                                    .background(PaperPalette.blueInk.opacity(0.14), in: Capsule())
-                                    .foregroundStyle(PaperPalette.blueInk)
+                                    .background(PaperPalette.blueInk(scheme).opacity(0.16), in: Capsule())
+                                    .foregroundStyle(PaperPalette.blueInk(scheme))
                             }
                         }
                         Text(subtitle)
@@ -509,21 +623,26 @@ struct ReceiptStubCard: View {
                         Text(signedAmount)
                             .font(.system(size: 18, weight: .bold, design: .rounded))
                             .monospacedDigit()
-                            .foregroundStyle(entry.type == .income ? PaperPalette.sageInk : (entry.type == .expense ? Color.primary : PaperPalette.blueInk))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .foregroundStyle(entry.type == .income ? PaperPalette.sageInk(scheme) : (entry.type == .expense ? Color.primary : PaperPalette.blueInk(scheme)))
                         if let targetCents = entry.targetCents, let tCur = targetCurrency, tCur != entry.currency {
                             Text("→ \(LedgerFormat.money(targetCents, currency: tCur))")
                                 .font(.caption2.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(PaperPalette.blueInk)
+                                .lineLimit(1)
+                                .foregroundStyle(PaperPalette.blueInk(scheme))
                         } else if entry.currency != .CNY {
                             Text("≈ \(LedgerFormat.money(entry.baseCents, currency: .CNY))")
                                 .font(.caption2.monospacedDigit())
+                                .lineLimit(1)
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .layoutPriority(1)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
-                .padding(.bottom, 9)
+                .padding(.bottom, 10)
 
                 GeometryReader { geo in
                     Path { line in
@@ -544,12 +663,12 @@ struct ReceiptStubCard: View {
                         .font(.system(size: 10, weight: .bold, design: .rounded))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(sealColor.opacity(0.8), lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(sealColor.opacity(0.82), lineWidth: 1))
                         .foregroundStyle(sealColor)
                         .rotationEffect(.degrees(-6))
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 7)
+                .frame(height: 29)
             }
         }
         .contentShape(Rectangle())
@@ -561,6 +680,7 @@ struct BalanceProjectionChart: View {
     let steps: [BalanceStep]
     let accountId: String
     let currency: CurrencyCode
+    @Environment(\.colorScheme) private var scheme
 
     private var series: [Int64] {
         steps.map { $0.balances[accountId] ?? 0 }
@@ -571,16 +691,18 @@ struct BalanceProjectionChart: View {
             if let first = series.first, let last = series.last {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("当前结余").font(.caption2).foregroundStyle(.secondary)
+                        Text("今日期末").font(.caption2).foregroundStyle(.secondary)
                         Text(LedgerFormat.money(first, currency: currency))
                             .font(.subheadline.weight(.bold)).monospacedDigit()
+                            .lineLimit(1).minimumScaleFactor(0.75)
                     }
                     Spacer()
                     VStack(alignment: .trailing, spacing: 2) {
-                        Text("\(steps.count) 天后预计").font(.caption2).foregroundStyle(.secondary)
+                        Text("第 \(steps.count) 天期末").font(.caption2).foregroundStyle(.secondary)
                         Text(LedgerFormat.money(last, currency: currency))
                             .font(.subheadline.weight(.bold)).monospacedDigit()
-                            .foregroundStyle(last < 0 ? PaperPalette.vermilion : PaperPalette.sageInk)
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                            .foregroundStyle(last < 0 ? PaperPalette.accent(scheme) : PaperPalette.sageInk(scheme))
                     }
                 }
             }
