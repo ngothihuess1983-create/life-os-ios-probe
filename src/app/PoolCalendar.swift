@@ -21,6 +21,8 @@ struct PoolCalendar: View {
     @State private var rippleStopTask: Task<Void, Never>?
     @State private var shaderOrigin = Date()
     @State private var isOnScreen = true
+    @State private var isVisibleInScroll = true
+    @GestureState private var gestureScrubbing = false
 
     init(date: Binding<Date>, skyKind: SkyWeatherKind? = nil, isScrubbing: Binding<Bool> = .constant(false)) {
         _date = date
@@ -43,30 +45,37 @@ struct PoolCalendar: View {
         scheme == .dark || (activeSky?.isDarkSky == true)
     }
 
-    /// Month-scoped daily income/expense totals and transfer/repayment-only markers (zero Tab 1 leak).
-    private var monthCellIndex: (totals: [String: LedgerTotals], internalOnlyDays: Set<String>) {
+    /// Month-scoped daily income/expense totals, transfer/repayment-only markers, and explicit overflow tracking (zero Tab 1 leak).
+    private var monthCellIndex: (totals: [String: LedgerTotals], internalOnlyDays: Set<String>, overflowDays: Set<String>) {
         let prefix = monthPrefix
         let monthItems = model.ledger.entries.filter { !$0.voided && $0.businessDate.hasPrefix(prefix) }
         let grouped = Dictionary(grouping: monthItems, by: \.businessDate)
         var totalsMap: [String: LedgerTotals] = [:]
         var internalDays = Set<String>()
+        var overflowDays = Set<String>()
         for (k, items) in grouped {
-            if let t = try? LedgerEngine.totals(items) {
-                totalsMap[k] = t
-            } else if !items.isEmpty {
-                internalDays.insert(k)
+            do {
+                if let t = try LedgerEngine.totals(items) {
+                    totalsMap[k] = t
+                } else if !items.isEmpty {
+                    internalDays.insert(k)
+                }
+            } catch {
+                overflowDays.insert(k)
             }
         }
-        return (totalsMap, internalDays)
+        return (totalsMap, internalDays, overflowDays)
     }
 
     private func compactYuan(_ cents: Int64) -> String {
-        let roundedYuan = (cents + 50) / 100
+        let whole = cents / 100
+        let remainder = cents % 100
+        let roundedYuan = whole + (remainder >= 50 ? 1 : 0)
         if roundedYuan >= 10_000 {
             return String(format: "%.1fw", Double(roundedYuan) / 10_000.0)
         }
         if roundedYuan == 0 && cents > 0 {
-            return String(format: ".%02lld", cents % 100)
+            return String(format: ".%02lld", remainder)
         }
         return "\(roundedYuan)"
     }
@@ -97,10 +106,14 @@ struct PoolCalendar: View {
     private func scrub(_ width: CGFloat) -> some Gesture {
         LongPressGesture(minimumDuration: 0.2)
             .sequenced(before: DragGesture(minimumDistance: 0))
+            .updating($gestureScrubbing) { value, state, _ in
+                if case .second(true, _) = value {
+                    state = true
+                }
+            }
             .onChanged { value in
                 switch value {
                 case .second(true, let drag):
-                    if !isScrubbing { isScrubbing = true }
                     guard let drag, width > 0 else { return }
                     let p = drag.location
                     guard p.x >= 0, p.x < width, p.y >= 0, p.y < row * 6 else { return }
@@ -112,23 +125,27 @@ struct PoolCalendar: View {
                     break
                 }
             }
-            .onEnded { _ in
-                isScrubbing = false
-            }
     }
 
     @ViewBuilder
-    private func cell(_ index: Int, width: CGFloat, totalsMap: [String: LedgerTotals], internalDays: Set<String>) -> some View {
+    private func cell(
+        _ index: Int,
+        width: CGFloat,
+        totalsMap: [String: LedgerTotals],
+        internalDays: Set<String>,
+        overflowDays: Set<String>
+    ) -> some View {
         let day = Day.offset(index - leading, from: first)
         let key = Day.key(day)
         let isFuture = calendar.startOfDay(for: day) > calendar.startOfDay(for: Date())
         let selected = calendar.isDate(day, inSameDayAs: date)
         let ledgerDay = totalsMap[key]
         let hasInternal = internalDays.contains(key)
+        let hasOverflow = overflowDays.contains(key)
         let darkBg = usesDarkCellBackdrop
-        let textInk: Color = selected ? .white : (darkBg ? Color(white: 0.95) : PaperPalette.espresso)
-        let expenseInk: Color = darkBg ? Color(red: 1.0, green: 0.62, blue: 0.48) : PaperPalette.vermilion
-        let incomeInk: Color = darkBg ? PaperPalette.sageInkDark : PaperPalette.sageInk
+        let textInk: Color = selected ? .white : (darkBg ? Color(white: 0.96) : PaperPalette.espresso)
+        let expenseInk: Color = darkBg ? Color(red: 1.0, green: 0.66, blue: 0.52) : Color(red: 0.56, green: 0.13, blue: 0.07)
+        let incomeInk: Color = darkBg ? PaperPalette.sageInkDark : Color(red: 0.08, green: 0.34, blue: 0.17)
         let transferDot: Color = darkBg ? PaperPalette.blueInkDark : PaperPalette.blueInk
 
         if (0..<length).contains(index - leading) {
@@ -146,7 +163,13 @@ struct PoolCalendar: View {
                         }
                         .foregroundStyle(textInk)
 
-                    if let ledgerDay {
+                    if hasOverflow {
+                        Text("超限")
+                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(expenseInk)
+                            .padding(.horizontal, 3)
+                            .background((darkBg ? Color.black : Color.white).opacity(0.32), in: Capsule())
+                    } else if let ledgerDay {
                         if ledgerDay.expenseCents > 0 {
                             Text("-\(compactYuan(ledgerDay.expenseCents))")
                                 .font(.system(size: 9, weight: .bold, design: .rounded))
@@ -154,6 +177,8 @@ struct PoolCalendar: View {
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.75)
                                 .foregroundStyle(expenseInk)
+                                .padding(.horizontal, activeSky != nil && !darkBg ? 3 : 0)
+                                .background(activeSky != nil && !darkBg ? Color.white.opacity(0.46) : .clear, in: Capsule())
                         }
                         if ledgerDay.incomeCents > 0 {
                             Text("+\(compactYuan(ledgerDay.incomeCents))")
@@ -162,6 +187,8 @@ struct PoolCalendar: View {
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.75)
                                 .foregroundStyle(incomeInk)
+                                .padding(.horizontal, activeSky != nil && !darkBg ? 3 : 0)
+                                .background(activeSky != nil && !darkBg ? Color.white.opacity(0.46) : .clear, in: Capsule())
                         }
                     } else if hasInternal {
                         Circle().fill(transferDot).frame(width: 4, height: 4)
@@ -216,7 +243,7 @@ struct PoolCalendar: View {
                 let code: Float = sky?.shaderCode ?? -1.0
                 let darkFlag: Float = darkBg ? 1.0 : 0.0
                 let gridSize = geo.size
-                let shouldPauseTimeline = reduced || !isOnScreen || scenePhase != .active
+                let shouldPauseTimeline = reduced || !isOnScreen || !isVisibleInScroll || scenePhase != .active
                     || (sky == nil && !rippleAnimating)
                 let frameInterval: TimeInterval? = (rippleAnimating || sky?.isHighMotion == true) ? nil : (1.0 / 30.0)
 
@@ -224,11 +251,17 @@ struct PoolCalendar: View {
                     let elapsed = max(0.0, timeline.date.timeIntervalSince(origin))
                     let rippleAge = elapsed - rippleStart
                     let rippleT: Float = (rippleAge >= 0 && rippleAge < 1.12) ? Float(rippleAge) : 2.0
-                    let shaderActive = !reduced && isOnScreen && (code >= -0.5 || rippleT < 1.12)
+                    let shaderActive = !reduced && isOnScreen && isVisibleInScroll && scenePhase == .active && (code >= -0.5 || rippleT < 1.12)
 
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 7), spacing: 0) {
                         ForEach(0..<42, id: \.self) { index in
-                            cell(index, width: gridSize.width, totalsMap: cellIndex.totals, internalDays: cellIndex.internalOnlyDays)
+                            cell(
+                                index,
+                                width: gridSize.width,
+                                totalsMap: cellIndex.totals,
+                                internalDays: cellIndex.internalOnlyDays,
+                                overflowDays: cellIndex.overflowDays
+                            )
                         }
                     }
                     .background(LinearGradient(colors: poolColors,
@@ -256,6 +289,15 @@ struct PoolCalendar: View {
         .background((sky?.skyColors(dark: scheme == .dark).first ?? Ink.blue).opacity(0.18), in: RoundedRectangle(cornerRadius: 30))
         .overlay(RoundedRectangle(cornerRadius: 30).stroke(.white.opacity(0.44), lineWidth: 1))
         .sensoryFeedback(.selection, trigger: Day.key(date))
+        .onScrollVisibilityChange(threshold: 0.05) { visible in
+            isVisibleInScroll = visible
+        }
+        .onChange(of: gestureScrubbing) { _, active in
+            isScrubbing = active
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { isScrubbing = false }
+        }
         .onAppear { isOnScreen = true }
         .onDisappear {
             isOnScreen = false

@@ -18,7 +18,13 @@ struct LedgerCalendarView: View {
         model.ledger.entries.filter { !$0.voided && $0.businessDate.hasPrefix(monthPrefix) }
     }
 
-    private var monthTotals: LedgerTotals? { try? LedgerEngine.totals(monthEntries) }
+    private var monthTotalsResult: (totals: LedgerTotals?, overflowed: Bool) {
+        do {
+            return (try LedgerEngine.totals(monthEntries), false)
+        } catch {
+            return (nil, true)
+        }
+    }
     private var hasMonthExpense: Bool { monthEntries.contains { $0.type == .expense } }
     private var hasMonthIncome: Bool { monthEntries.contains { $0.type == .income } }
 
@@ -50,22 +56,23 @@ struct LedgerCalendarView: View {
                 PoolCalendar(date: $date, skyKind: weather.effectiveKind, isScrubbing: $isScrubbing)
 
                 // Streamlined monthly summary (Cungen 0.8.6.1 layout)
+                let mRes = monthTotalsResult
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Text("\(monthPrefix) 月度汇总")
                             .font(.subheadline.weight(.bold))
                         Spacer()
-                        Text(monthTotals.map { "\($0.count) 笔收支" } ?? "暂无收支")
+                        Text(mRes.overflowed ? "汇总超限" : (mRes.totals.map { "\($0.count) 笔收支" } ?? "暂无收支"))
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
 
                     HStack {
-                        miniMetric("支出", hasMonthExpense ? LedgerFormat.money(monthTotals?.expenseCents) : "—", PaperPalette.accent(scheme))
+                        miniMetric("支出", mRes.overflowed ? "超限" : (hasMonthExpense ? LedgerFormat.money(mRes.totals?.expenseCents) : "—"), PaperPalette.accent(scheme))
                         Spacer()
-                        miniMetric("收入", hasMonthIncome ? LedgerFormat.money(monthTotals?.incomeCents) : "—", PaperPalette.sageInk(scheme))
+                        miniMetric("收入", mRes.overflowed ? "超限" : (hasMonthIncome ? LedgerFormat.money(mRes.totals?.incomeCents) : "—"), PaperPalette.sageInk(scheme))
                         Spacer()
-                        miniMetric("结余", LedgerFormat.money(monthTotals?.netCents, signed: true), Color.primary)
+                        miniMetric("结余", mRes.overflowed ? "超限" : LedgerFormat.money(mRes.totals?.netCents, signed: true), Color.primary)
                     }
 
                     if !upcomingExpenses.isEmpty {
@@ -375,6 +382,9 @@ private struct WeatherDetailSheet: View {
 
                 Section("开关") {
                     Toggle("允许日历天气联网（Open-Meteo）", isOn: $weatherEnabled)
+                        .onChange(of: weatherEnabled) { _, enabled in
+                            weather.handleNetworkToggle(enabled: enabled)
+                        }
                     Toggle("启用「天光入池」Metal 天光着色", isOn: $weatherFXEnabled)
                 }
             }

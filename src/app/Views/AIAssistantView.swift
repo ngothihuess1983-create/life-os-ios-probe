@@ -9,8 +9,14 @@ struct AIAssistantView: View {
     @State private var messages: [AIChatMessage] = []
     @State private var inputText = ""
     @State private var sending = false
+    @State private var sendGen: UInt64 = 0
     @State private var errorMessage: String?
+    @State private var sessionNotice: String?
     @State private var showProviderSheet = false
+
+    private var endpointSessionKey: String {
+        "\(config.preset.rawValue)|\(config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+    }
 
     private let quickPrompts: [String] = [
         "这个月支出去向排名前 5 是什么？",
@@ -27,15 +33,20 @@ struct AIAssistantView: View {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !sending else { return }
         errorMessage = nil
+        sessionNotice = nil
         let priorHistory = messages
         let userMessage = AIChatMessage(role: .user, content: trimmed)
         messages.append(userMessage)
         inputText = ""
         sending = true
+        sendGen &+= 1
+        let gen = sendGen
 
         let activeConfig = config
         Task {
-            defer { sending = false }
+            defer {
+                if sendGen == gen { sending = false }
+            }
             do {
                 let reply = try await AILedgerEngine.send(
                     userText: trimmed,
@@ -44,8 +55,10 @@ struct AIAssistantView: View {
                     repository: ProbeStore.shared,
                     today: Date()
                 )
+                guard sendGen == gen else { return }
                 messages.append(reply.assistantMessage)
             } catch {
+                guard sendGen == gen else { return }
                 errorMessage = error.localizedDescription
             }
         }
@@ -110,6 +123,15 @@ struct AIAssistantView: View {
                             .id("typing-indicator")
                         }
 
+                        if let sessionNotice {
+                            Text(sessionNotice)
+                                .font(.caption)
+                                .foregroundStyle(PaperPalette.blueInk(scheme))
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(PaperPalette.blueInk(scheme).opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                        }
+
                         if let errorMessage {
                             Text(errorMessage)
                                 .font(.caption)
@@ -153,6 +175,16 @@ struct AIAssistantView: View {
                     Image(systemName: "slider.horizontal.3")
                         .accessibilityLabel("配置模型与 API Key")
                 }
+                .disabled(sending)
+            }
+        }
+        .onChange(of: endpointSessionKey) { oldKey, newKey in
+            guard oldKey != newKey else { return }
+            sendGen &+= 1
+            sending = false
+            if !messages.isEmpty {
+                messages.removeAll()
+                sessionNotice = "已切换模型服务商或接口地址，为防止历史账本对话泄露给新服务商，已自动清空原会话。"
             }
         }
         .sheet(isPresented: $showProviderSheet) {
@@ -179,6 +211,7 @@ struct AIAssistantView: View {
             .background(PaperPalette.drawerSurface(scheme))
         }
         .buttonStyle(.plain)
+        .disabled(sending)
     }
 
     private var emptyChatCard: some View {
@@ -192,9 +225,11 @@ struct AIAssistantView: View {
                         .foregroundStyle(PaperPalette.accent(scheme))
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("本地查账与自然语言记账")
+                    Text("账本工具查询与自然语言记账")
                         .font(.subheadline.weight(.bold))
-                    Text("支持 DeepSeek / 通义千问 / Kimi / 智谱 / OpenAI / 局域网 Hub，写入前必须由你点击确认。")
+                    Text(config.preset == .localHub
+                         ? "当前使用本地局域网 Hub；所有记账写入前必须由你点击确认。"
+                         : "云端模型会接收活跃账户名与所查询的汇总/匹配账单明细（不含密钥）；切换服务商会自动清空会话，写入前必须由你确认。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -345,16 +380,25 @@ private struct AIProviderSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var preset: AIProviderPreset
     @State private var baseURL: String
+    @State private var loadedKeyHost: String?
     @State private var modelName: String
     @State private var apiKey: String
+    @State private var keyClearedForHostChange = false
+    @State private var saveError: String?
     @State private var testStatus: String?
     @State private var testing = false
+
+    private static func normalizedHost(of rawURL: String) -> String? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        return URL(string: trimmed)?.host?.lowercased()
+    }
 
     init(config: Binding<AIConfiguration>) {
         _config = config
         let current = config.wrappedValue
         _preset = State(initialValue: current.preset)
         _baseURL = State(initialValue: current.baseURL)
+        _loadedKeyHost = State(initialValue: Self.normalizedHost(of: current.baseURL))
         _modelName = State(initialValue: current.modelName)
         _apiKey = State(initialValue: AIKeychainStore.loadKey(for: current.preset))
     }
@@ -363,34 +407,70 @@ private struct AIProviderSettingsSheet: View {
         preset = next
         let loaded = AIConfigurationStore.load(for: next)
         baseURL = loaded.baseURL
+        loadedKeyHost = Self.normalizedHost(of: loaded.baseURL)
         modelName = loaded.modelName
         apiKey = AIKeychainStore.loadKey(for: next)
+        keyClearedForHostChange = false
+        saveError = nil
         testStatus = nil
+    }
+
+    private func validatedDraft() throws -> (config: AIConfiguration, cleanKey: String) {
+        let trimmedURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        _ = try AILedgerEngine.resolveCompletionsURL(from: trimmedURL)
+        guard !trimmedModel.isEmpty else {
+            throw AILedgerError.missingModelName
+        }
+        guard trimmedKey.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw AILedgerError.invalidAction("密钥包含无效控制字符")
+        }
+        if preset.requiresAPIKey && trimmedKey.isEmpty {
+            throw AILedgerError.missingAPIKey(preset.displayName)
+        }
+        return (
+            AIConfiguration(
+                preset: preset,
+                baseURL: trimmedURL,
+                modelName: trimmedModel,
+                temperature: config.temperature
+            ),
+            trimmedKey
+        )
     }
 
     private func save() {
-        let updated = AIConfiguration(
-            preset: preset,
-            baseURL: baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
-            modelName: modelName.trimmingCharacters(in: .whitespacesAndNewlines),
-            temperature: config.temperature
-        )
-        AIConfigurationStore.save(updated)
-        AIKeychainStore.saveKey(apiKey, for: preset)
-        config = updated
-        dismiss()
+        saveError = nil
+        do {
+            let (updated, cleanKey) = try validatedDraft()
+            AIConfigurationStore.save(updated)
+            if cleanKey.isEmpty {
+                AIKeychainStore.clearKey(for: preset)
+            } else {
+                AIKeychainStore.saveKey(cleanKey, for: preset)
+            }
+            config = updated
+            dismiss()
+        } catch {
+            saveError = error.localizedDescription
+        }
     }
 
     private func runTest() {
-        testing = true
+        saveError = nil
         testStatus = nil
-        let candidate = AIConfiguration(
-            preset: preset,
-            baseURL: baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
-            modelName: modelName.trimmingCharacters(in: .whitespacesAndNewlines),
-            temperature: config.temperature
-        )
-        let keySnapshot = apiKey
+        let candidate: AIConfiguration
+        let keySnapshot: String
+        do {
+            let validated = try validatedDraft()
+            candidate = validated.config
+            keySnapshot = validated.cleanKey
+        } catch {
+            testStatus = error.localizedDescription
+            return
+        }
+        testing = true
         Task {
             defer { testing = false }
             do {
@@ -417,6 +497,15 @@ private struct AIProviderSettingsSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
+                        .onChange(of: baseURL) { _, updatedURL in
+                            saveError = nil
+                            let newHost = Self.normalizedHost(of: updatedURL)
+                            if let oldHost = loadedKeyHost, let newHost, newHost != oldHost, !apiKey.isEmpty {
+                                apiKey = ""
+                                loadedKeyHost = newHost
+                                keyClearedForHostChange = true
+                            }
+                        }
                     TextField("模型名称", text: $modelName)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -439,17 +528,34 @@ private struct AIProviderSettingsSheet: View {
                     SecureField(preset.apiKeyPlaceholder, text: $apiKey)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .onChange(of: apiKey) { _, updatedKey in
+                            saveError = nil
+                            keyClearedForHostChange = false
+                            if !updatedKey.isEmpty, loadedKeyHost == nil {
+                                loadedKeyHost = Self.normalizedHost(of: baseURL)
+                            }
+                        }
+                    if keyClearedForHostChange {
+                        Text("检测到接口主机已变更，已自动清空原主机密钥以防误发，请重新输入目标服务商 API Key。")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                     if !apiKey.isEmpty {
-                        Button("清除此服务商 API Key", role: .destructive) {
+                        Button("清空输入框中的 API Key（保存后生效）", role: .destructive) {
                             apiKey = ""
-                            AIKeychainStore.clearKey(for: preset)
                         }
                         .font(.caption)
                     }
                 } header: {
                     Text("API Key（Keychain 安全存储）")
                 } footer: {
-                    Text("密钥仅保存在本机 Keychain，绝不写入 UserDefaults、本地备份或家庭局域网同步事件。")
+                    Text("密钥仅保存在本机 Keychain，绝不写入 UserDefaults、本地备份或家庭局域网同步事件；点「取消」不会改动现有已保存密钥。")
+                }
+
+                if let saveError {
+                    Section {
+                        Text(saveError).font(.caption).foregroundStyle(.red)
+                    }
                 }
 
                 Section {
@@ -464,7 +570,7 @@ private struct AIProviderSettingsSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("保存") { save() } }
+                ToolbarItem(placement: .confirmationAction) { Button("保存") { save() }.disabled(testing) }
             }
         }
     }

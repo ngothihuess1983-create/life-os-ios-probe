@@ -20,9 +20,20 @@ struct WalletStackView: View {
         model.ledger.accounts.filter(\.archived)
     }
 
+    /// Real-time balances strictly as of `model.today` so future-dated entries align with `LedgerEngine.projection`.
+    private var asOfTodayLedger: LedgerSnapshot {
+        var copy = model.ledger
+        copy.entries = model.ledger.entries.filter { $0.businessDate <= model.today }
+        return copy
+    }
+
+    private var futureDatedEntryCount: Int {
+        model.ledger.entries.filter { !$0.voided && $0.businessDate > model.today }.count
+    }
+
     private var balanceResult: (values: [String: Int64]?, failed: Bool) {
         do {
-            return (try LedgerEngine.balances(model.ledger), false)
+            return (try LedgerEngine.balances(asOfTodayLedger), false)
         } catch {
             return (nil, true)
         }
@@ -81,27 +92,37 @@ struct WalletStackView: View {
         }
     }
 
-    private func monthlyFlow(for acc: LedgerAccount) -> (inflow: Int64?, outflow: Int64?, overflowed: Bool) {
+    private func monthlyFlow(for acc: LedgerAccount) -> (inflow: Int64?, outflow: Int64?, overflowed: Bool, futureCount: Int) {
         let prefix = String(model.today.prefix(7))
         var inflow: Int64 = 0
         var outflow: Int64 = 0
+        var hasInflow = false
+        var hasOutflow = false
+        var futureCount = 0
         for entry in frontEntries where entry.businessDate.hasPrefix(prefix) {
+            if entry.businessDate > model.today {
+                futureCount += 1
+                continue
+            }
             if entry.accountId == acc.id {
                 if entry.type == .income {
-                    guard let next = LedgerFormat.safeAdd(inflow, entry.amountCents) else { return (nil, nil, true) }
+                    guard let next = LedgerFormat.safeAdd(inflow, entry.amountCents) else { return (nil, nil, true, futureCount) }
                     inflow = next
+                    hasInflow = true
                 } else {
-                    guard let next = LedgerFormat.safeAdd(outflow, entry.amountCents) else { return (nil, nil, true) }
+                    guard let next = LedgerFormat.safeAdd(outflow, entry.amountCents) else { return (nil, nil, true, futureCount) }
                     outflow = next
+                    hasOutflow = true
                 }
             }
             if entry.targetAccountId == acc.id {
                 let leg = entry.targetCents ?? entry.amountCents
-                guard let next = LedgerFormat.safeAdd(inflow, leg) else { return (nil, nil, true) }
+                guard let next = LedgerFormat.safeAdd(inflow, leg) else { return (nil, nil, true, futureCount) }
                 inflow = next
+                hasInflow = true
             }
         }
-        return (inflow, outflow, false)
+        return (hasInflow ? inflow : nil, hasOutflow ? outflow : nil, false, futureCount)
     }
 
     private var projectionSteps: [BalanceStep] {
@@ -207,6 +228,11 @@ struct WalletStackView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+                if futureDatedEntryCount > 0 {
+                    Text("实时余额截至今日，另有 \(futureDatedEntryCount) 笔未来提前入账计入下方余额推演")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
             Spacer()
             Button { cycleToNextAccount() } label: {
@@ -304,21 +330,31 @@ struct WalletStackView: View {
         let flow = monthlyFlow(for: acc)
         let expectedVer = model.ledger.versions[LedgerChange.account(acc).entityId]
         return VStack(spacing: 12) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("本月流入").font(.caption2).foregroundStyle(.secondary)
-                    Text(flow.overflowed ? "超出上限" : LedgerFormat.money(flow.inflow, currency: acc.currency))
-                        .font(.subheadline.weight(.bold)).monospacedDigit()
-                        .lineLimit(1).minimumScaleFactor(0.75)
-                        .foregroundStyle(PaperPalette.sageInk(scheme))
+            VStack(spacing: 6) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("本月流入（截至今日）").font(.caption2).foregroundStyle(.secondary)
+                        Text(flow.overflowed ? "超出上限" : LedgerFormat.money(flow.inflow, currency: acc.currency))
+                            .font(.subheadline.weight(.bold)).monospacedDigit()
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                            .foregroundStyle(PaperPalette.sageInk(scheme))
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text("本月流出（截至今日）").font(.caption2).foregroundStyle(.secondary)
+                        Text(flow.overflowed ? "超出上限" : LedgerFormat.money(flow.outflow, currency: acc.currency))
+                            .font(.subheadline.weight(.bold)).monospacedDigit()
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                            .foregroundStyle(PaperPalette.accent(scheme))
+                    }
                 }
-                Spacer()
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text("本月流出").font(.caption2).foregroundStyle(.secondary)
-                    Text(flow.overflowed ? "超出上限" : LedgerFormat.money(flow.outflow, currency: acc.currency))
-                        .font(.subheadline.weight(.bold)).monospacedDigit()
-                        .lineLimit(1).minimumScaleFactor(0.75)
-                        .foregroundStyle(PaperPalette.accent(scheme))
+                if flow.futureCount > 0 {
+                    HStack {
+                        Text("含 \(flow.futureCount) 笔本月未来提前入账（未计入今日实时余额）")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
                 }
             }
             .padding(.horizontal, 14)
@@ -430,7 +466,8 @@ private struct PhysicalWalletCard: View {
     let balanceCents: Int64?
     let isFront: Bool
     let onPeelFilm: () -> Bool
-    @State private var peelProgress: CGFloat = 0
+    @State private var committedPeel: CGFloat = 0
+    @GestureState private var dragPeel: CGFloat = 0
     @State private var peeling = false
     @State private var loadedAvatar: UIImage?
     @Environment(\.accessibilityReduceMotion) private var reduce
@@ -445,13 +482,13 @@ private struct PhysicalWalletCard: View {
         guard !peeling else { return }
         peeling = true
         withAnimation(reduce ? nil : .spring(duration: 0.36, bounce: 0.12)) {
-            peelProgress = 1.0
+            committedPeel = 1.0
         }
         Task { @MainActor in
             if !reduce { try? await Task.sleep(for: .milliseconds(340)) }
             let ok = onPeelFilm()
             if !ok {
-                withAnimation(reduce ? nil : .snappy) { peelProgress = 0 }
+                withAnimation(reduce ? nil : .snappy) { committedPeel = 0 }
             }
             peeling = false
         }
@@ -567,7 +604,7 @@ private struct PhysicalWalletCard: View {
     }
 
     private var rightMiddlePeelableFilm: some View {
-        let progress = peelProgress
+        let progress = max(committedPeel, dragPeel)
         return GeometryReader { geo in
             ZStack(alignment: .trailing) {
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -614,12 +651,12 @@ private struct PhysicalWalletCard: View {
                     .opacity(max(0, 1.0 - progress * 1.15))
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 12, coordinateSpace: .named("peelCard"))
-                            .onChanged { value in
+                            .updating($dragPeel) { value, state, _ in
                                 guard !peeling else { return }
                                 let dx = -value.translation.width
                                 let dy = abs(value.translation.height)
                                 guard dx > dy * 1.2, dx > 0 else { return }
-                                peelProgress = min(1.0, dx / max(110, geo.size.width * 0.55))
+                                state = min(1.0, dx / max(110, geo.size.width * 0.55))
                             }
                             .onEnded { value in
                                 guard !peeling else { return }
@@ -627,8 +664,6 @@ private struct PhysicalWalletCard: View {
                                 let dy = abs(value.translation.height)
                                 if dx > dy * 1.1 && dx > geo.size.width * 0.24 {
                                     completePeel()
-                                } else {
-                                    withAnimation(reduce ? nil : .snappy) { peelProgress = 0 }
                                 }
                             }
                     )
@@ -712,6 +747,9 @@ struct AccountEditorSheet: View {
     @State private var colorHex: String
     @State private var customPhotoPath: String?
     @State private var newlySavedPhotos: [String] = []
+    @State private var photoLoadGen: UInt64 = 0
+    @State private var photoLoading = false
+    @State private var didCommit = false
     @State private var archived: Bool
     @State private var bankQuery = ""
     @State private var photoItem: PhotosPickerItem?
@@ -767,6 +805,7 @@ struct AccountEditorSheet: View {
         if let err = model.saveAccount(account, replacing: route.expectedVersion) {
             errorMessage = err
         } else {
+            didCommit = true
             cleanupPhotos(keeping: customPhotoPath)
             dismiss()
         }
@@ -874,26 +913,44 @@ struct AccountEditorSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") {
-                        for file in newlySavedPhotos { AccountPhotoStore.remove(named: file) }
                         dismiss()
                     }
                 }
-                ToolbarItem(placement: .confirmationAction) { Button("保存") { save() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { save() }.disabled(photoLoading)
+                }
+            }
+            .onDisappear {
+                if !didCommit {
+                    for file in newlySavedPhotos { AccountPhotoStore.remove(named: file) }
+                }
             }
             .onChange(of: photoItem) { _, selected in
                 guard let selected else { return }
                 let targetId = draftAccountId
+                photoLoadGen &+= 1
+                let gen = photoLoadGen
+                photoLoading = true
                 Task {
-                    defer { photoItem = nil }
+                    defer {
+                        if photoLoadGen == gen { photoLoading = false }
+                        photoItem = nil
+                    }
                     do {
                         guard let data = try await selected.loadTransferable(type: Data.self) else {
                             throw JournalError.invalid
                         }
                         let stored = try await AccountPhotoStore.saveDownscaled(data, accountId: targetId)
+                        if photoLoadGen != gen || didCommit {
+                            AccountPhotoStore.remove(named: stored)
+                            return
+                        }
                         newlySavedPhotos.append(stored)
                         customPhotoPath = stored
                     } catch {
-                        errorMessage = "头像保存失败：\(error.localizedDescription)"
+                        if photoLoadGen == gen {
+                            errorMessage = "头像保存失败：\(error.localizedDescription)"
+                        }
                     }
                 }
             }

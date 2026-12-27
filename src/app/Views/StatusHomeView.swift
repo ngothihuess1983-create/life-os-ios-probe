@@ -74,7 +74,7 @@ struct StatusHomeView: View {
     @EnvironmentObject private var model: LifeModel
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduce
-    @AppStorage("healthKitAuthorizedOnce") private var healthAuthorizedOnce = false
+    @AppStorage("healthKitAuthRequested") private var healthAuthRequested = false
 
     @State private var date = Date()
     @State private var focus: StatusFocus = .health
@@ -101,8 +101,12 @@ struct StatusHomeView: View {
     private var latestMoodEvent: SyncEvent? { dayEvents.first { $0.fact == .mood } }
     private var todayLifeEvents: [SyncEvent] { dayEvents.filter { $0.fact == .life } }
 
-    private var hasAnyHealthToday: Bool {
-        sleepMinutes != nil || steps != nil || activeKcal != nil || exerciseMin != nil
+    /// Only true when real HealthKit-sourced samples arrived today (manual entries never suppress the HealthKit auth prompt).
+    private var hasHealthKitDataToday: Bool {
+        dayEvents.contains {
+            ($0.fact == .sleep || $0.fact == .activity)
+                && $0.payload["source"]?.stringValue == "healthkit"
+        }
     }
 
     private func matchingStampEvent(for preset: LifeStampPreset) -> SyncEvent? {
@@ -135,8 +139,10 @@ struct StatusHomeView: View {
                 }
 
                 #if LIFEOS_FULL_TARGET && canImport(HealthKit)
-                if !healthAuthorizedOnce && !hasAnyHealthToday {
+                if !healthAuthRequested && !hasHealthKitDataToday {
                     healthAuthBanner
+                } else if !hasHealthKitDataToday {
+                    healthRetryStrip
                 }
                 #endif
 
@@ -179,7 +185,11 @@ struct StatusHomeView: View {
         .onChange(of: model.today) { old, _ in
             if Day.key(date) == old { date = Date() }
         }
-        .onChange(of: model.journal.records.count) { _, _ in
+        .onChange(of: dayKey) { _, _ in
+            pendingStampKeys.removeAll()
+            moodBusy = false
+        }
+        .onChange(of: model.journalRevision) { _, _ in
             pendingStampKeys.removeAll()
             moodBusy = false
         }
@@ -264,6 +274,28 @@ struct StatusHomeView: View {
         .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(.white.opacity(scheme == .dark ? 0.08 : 0.72), lineWidth: 1))
         .shadow(color: .black.opacity(scheme == .dark ? 0.25 : 0.06), radius: 8, y: 3)
+    }
+
+    private var healthRetryStrip: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "heart.text.square")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(PaperPalette.blueInk(scheme))
+            Text("Apple 健康：\(model.healthStatus)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer()
+            Button("重新授权/读取") {
+                Task { _ = await model.health(authorize: true) }
+            }
+            .font(.caption.weight(.bold))
+            .foregroundStyle(PaperPalette.accent(scheme))
+            .layoutPriority(1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
     #endif
 
@@ -474,7 +506,9 @@ struct StatusHomeView: View {
                         } else if !pendingStampKeys.contains(preset.key) {
                             pendingStampKeys.insert(preset.key)
                             stampTick += 1
-                            model.addLifeStamp(preset, on: date)
+                            if model.addLifeStamp(preset, on: date) != nil {
+                                pendingStampKeys.remove(preset.key)
+                            }
                         }
                     } label: {
                         HStack(spacing: 6) {
@@ -542,7 +576,9 @@ struct StatusHomeView: View {
                         guard !moodBusy, moodScore != score else { return }
                         moodBusy = true
                         stampTick += 1
-                        model.setQuickMood(score, on: date, replacing: latestMoodEvent)
+                        if model.setQuickMood(score, on: date, replacing: latestMoodEvent) != nil {
+                            moodBusy = false
+                        }
                     } label: {
                         Text("\(score)")
                             .font(.subheadline.weight(.bold).monospacedDigit())

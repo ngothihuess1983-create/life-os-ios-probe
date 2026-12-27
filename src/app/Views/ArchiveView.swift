@@ -139,8 +139,8 @@ struct ArchiveView: View {
             }
         }
         .onAppear { latchMonotonicFloors() }
-        .onChange(of: model.journal.records.count) { _, _ in latchMonotonicFloors() }
-        .onChange(of: model.ledger.entries.count) { _, _ in latchMonotonicFloors() }
+        .onChange(of: model.journalRevision) { _, _ in latchMonotonicFloors() }
+        .onChange(of: model.ledgerRevision) { _, _ in latchMonotonicFloors() }
     }
 
     private var savePointCardStack: some View {

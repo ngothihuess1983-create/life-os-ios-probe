@@ -24,6 +24,7 @@ struct ProbeEntry: TimelineEntry {
     let date: Date
     let hidden: Bool
     let available: Bool
+    let staleSnapshot: Bool
     let smoke: Int?
     let spend: Int?
     let sleep: Int?
@@ -31,7 +32,7 @@ struct ProbeEntry: TimelineEntry {
 
 struct ProbeTimelineProvider: TimelineProvider {
     func placeholder(in context: Context) -> ProbeEntry {
-        ProbeEntry(date: Date(), hidden: false, available: true, smoke: nil, spend: nil, sleep: nil)
+        ProbeEntry(date: Date(), hidden: false, available: true, staleSnapshot: false, smoke: nil, spend: nil, sleep: nil)
     }
 
     private func entry(_ date: Date) -> ProbeEntry {
@@ -40,6 +41,7 @@ struct ProbeTimelineProvider: TimelineProvider {
         let pending = SnapshotStore.drainCommands(resolution: resolution)
         let snapshot = SnapshotStore.readSnapshot(resolution: resolution)
         let current = snapshot?.businessDate == day ? snapshot : nil
+        let isStale = snapshot != nil && current == nil
         let applied = Set(snapshot?.appliedCommands ?? [])
         let extra = pending.filter { item in
             let command = item.1
@@ -50,8 +52,8 @@ struct ProbeTimelineProvider: TimelineProvider {
         }.count
         let smoke = extra > 0 ? (current?.todaySmokeCount ?? 0) + extra : current?.todaySmokeCount
         return ProbeEntry(date: date, hidden: snapshot?.hidden ?? false,
-                          available: resolution.isAvailable, smoke: smoke,
-                          spend: current?.todaySpendCents, sleep: current?.sleepMinutes)
+                          available: resolution.isAvailable, staleSnapshot: isStale,
+                          smoke: smoke, spend: current?.todaySpendCents, sleep: current?.sleepMinutes)
     }
 
     func getSnapshot(in context: Context, completion: @escaping (ProbeEntry) -> Void) {
@@ -67,6 +69,7 @@ struct ProbeTimelineProvider: TimelineProvider {
 
 struct ProbeWidgetView: View {
     @Environment(\.widgetFamily) private var family
+    @Environment(\.widgetRenderingMode) private var renderingMode
     @Environment(\.colorScheme) private var scheme
     let entry: ProbeEntry
 
@@ -81,7 +84,7 @@ struct ProbeWidgetView: View {
             } else if entry.hidden {
                 Label("已隐藏", systemImage: "lock")
             } else if family == .accessoryInline {
-                Text("烟 \(smoke) · \(spend)")
+                Text(entry.staleSnapshot ? "昨日快照 · 待刷新" : "烟 \(smoke) · \(spend)")
             } else if family == .accessoryCircular {
                 VStack(spacing: 0) {
                     Image(systemName: "flame")
@@ -89,13 +92,19 @@ struct ProbeWidgetView: View {
                 }
             } else if family == .accessoryRectangular {
                 VStack(alignment: .leading) {
-                    Text("烟 \(smoke)   \(spend)").bold()
+                    Text(entry.staleSnapshot ? "昨日快照 · \(spend)" : "烟 \(smoke)   \(spend)").bold()
                     Text("睡眠 \(sleep)").font(.caption)
                 }
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text(entry.date, format: .dateTime.month().day()).font(.caption.weight(.semibold))
+                        if entry.staleSnapshot {
+                            Text("昨日快照")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(.secondary.opacity(0.18), in: Capsule())
+                        }
                         Spacer()
                         Image(systemName: "ticket")
                     }.foregroundStyle(.secondary)
@@ -121,7 +130,7 @@ struct ProbeWidgetView: View {
         }
         .fontDesign(.rounded).monospacedDigit().lineLimit(1).minimumScaleFactor(0.6)
         .containerBackground(for: .widget) {
-            if family == .systemSmall || family == .systemMedium {
+            if (family == .systemSmall || family == .systemMedium) && renderingMode == .fullColor {
                 scheme == .dark
                     ? Color(red: 0.16, green: 0.15, blue: 0.135)
                     : Color(red: 1, green: 0.989, blue: 0.969)

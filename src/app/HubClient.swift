@@ -88,7 +88,7 @@ public final class HubClient: ObservableObject {
 
     public init(store: ProbeStore = .shared) {
         self.store = store
-        self.baseURLString = UserDefaults.standard.string(forKey: "lifeos_hub_base_url") ?? "http://192.168.31.86:8787"
+        self.baseURLString = UserDefaults.standard.string(forKey: "lifeos_hub_base_url") ?? ""
         self.token = TokenKeychain.load()
 
         let cfg = URLSessionConfiguration.default

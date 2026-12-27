@@ -160,8 +160,29 @@ struct LibraryPage: View {
                 Section("截图待核对") {
                     ForEach(model.journal.drafts) { draft in
                         Button {
-                            model.editor = EditorRoute(fact: draft.fact, date: min(Day.date(draft.day) ?? Date(), Date()),
-                                                       draft: draft)
+                            let targetDate = min(Day.date(draft.day) ?? Date(), Date())
+                            if draft.fact == .expense {
+                                let digestHex = draft.id.hasPrefix("expense-")
+                                    ? String(draft.id.dropFirst("expense-".count))
+                                    : draft.id
+                                model.ledgerEditor = LedgerEntryRoute(
+                                    entry: nil,
+                                    expectedVersion: nil,
+                                    defaultAccountId: nil,
+                                    defaultDate: targetDate,
+                                    prefillAmountCents: draft.value.map { Int64($0) },
+                                    prefillCategory: "其他",
+                                    prefillMerchant: nil,
+                                    prefillBrandKey: nil,
+                                    prefillSource: "vision_review",
+                                    prefillNotice: "来自截图待核对草稿：请核对金额、人民币账户与分类后入账。",
+                                    prefillCaptureDraft: draft,
+                                    prefillEntryId: "ocr-" + String(digestHex.prefix(24)),
+                                    restrictToCNY: true
+                                )
+                            } else {
+                                model.editor = EditorRoute(fact: draft.fact, date: targetDate, draft: draft)
+                            }
                         } label: {
                             LabeledContent("\(draft.day) · \(draft.fact.title)", value: draft.fact.display(draft.value))
                         }
@@ -234,12 +255,34 @@ private struct ResolvePage: View {
     @EnvironmentObject private var model: LifeModel
     @Environment(\.dismiss) private var dismiss
     @State private var choice: SyncEvent?
+
+    private func isVoidHead(_ event: SyncEvent) -> Bool {
+        event.fact == .void
+            || event.effectiveKind == "record.void"
+            || event.payload["voided"]?.boolValue == true
+    }
+
+    private var hasVoidHead: Bool {
+        heads.contains(where: isVoidHead)
+    }
+
     var body: some View {
         List {
+            if hasVoidHead {
+                Section {
+                    Label("该实体已有作废分支：按作废不可逆原则只能确认作废版本，禁止复活已作废账单或记录。", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
             ForEach(heads) { head in
+                let blocked = hasVoidHead && !isVoidHead(head)
                 Section {
                     Version(event: head)
-                    Button("采用此版本") { choice = head }
+                    Button(blocked ? "不可采用（冲突含作废版本）" : "采用此版本") {
+                        choice = head
+                    }
+                    .disabled(blocked)
                 }
             }
         }
@@ -248,8 +291,10 @@ private struct ResolvePage: View {
             get: { choice != nil }, set: { if !$0 { choice = nil } }
         ), presenting: choice) { selected in
             Button("确认合并") {
-                model.apply { try model.db.resolve(selected, among: heads) }
-                dismiss()
+                if !hasVoidHead || isVoidHead(selected) {
+                    model.apply { try model.db.resolve(selected, among: heads) }
+                    dismiss()
+                }
             }
         }
     }

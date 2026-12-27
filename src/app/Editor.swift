@@ -63,7 +63,17 @@ struct Editor: View {
         case .expense:
             fields["amount_cents"] = try cents()
             fields["category"] = category.isEmpty ? .null : .string(category)
-        case .sleep, .screen: fields["minutes"] = try number(amount, range: 0...1440)
+        case .sleep:
+            let newMinutes = try number(amount, range: 0...1440)
+            fields["minutes"] = newMinutes
+            // Clear stale Watch sleep stage breakdowns whenever total sleep duration is manually revised.
+            if route.event != nil && newMinutes != route.event?.payload["minutes"] {
+                for staleKey in ["deep_minutes", "core_minutes", "rem_minutes", "awake_minutes", "bedtime", "wake_time"] {
+                    fields.removeValue(forKey: staleKey)
+                }
+            }
+        case .screen:
+            fields["minutes"] = try number(amount, range: 0...1440)
         case .mood: fields["score"] = try number(amount, range: 1...5)
         case .activity:
             fields["steps"] = try number(amount, range: 0...1_000_000)
@@ -126,18 +136,29 @@ struct Editor: View {
         }
     }
 
+    private var locksDailyEntityDate: Bool {
+        route.event != nil && (route.fact == .sleep || route.fact == .activity)
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 formFields
                 Section {
-                    DatePicker("归属日期", selection: $date, in: ...Date(), displayedComponents: .date)
-                    if Day.allowsYesterday(Date()) {
-                        HStack {
-                            Button("记在昨天") { date = Day.offset(-1, from: Date()) }
-                            Spacer()
-                            Button("记在今天") { date = Date() }
-                        }.buttonStyle(.borderless)
+                    if locksDailyEntityDate {
+                        LabeledContent("归属日期", value: Day.key(date))
+                        Text("睡眠与活动按天绑定唯一实体；如需改记到其他日期，请先作废本条再在目标日期补录。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        DatePicker("归属日期", selection: $date, in: ...Date(), displayedComponents: .date)
+                        if Day.allowsYesterday(Date()) {
+                            HStack {
+                                Button("记在昨天") { date = Day.offset(-1, from: Date()) }
+                                Spacer()
+                                Button("记在今天") { date = Date() }
+                            }.buttonStyle(.borderless)
+                        }
                     }
                 }
                 if let errorMessage { Text(errorMessage).foregroundStyle(.red) }

@@ -8,35 +8,72 @@ struct ImportBackupView: View {
 
     // CSV import state
     @State private var showCSVImporter = false
+    @State private var lastCSVData: Data?
     @State private var csvPreview: CSVImportPreview?
     @State private var csvCommitReport: CSVImportCommitReport?
     @State private var selectedAccountId: String = ""
     @State private var csvError: String?
     @State private var csvBusy = false
+    @State private var csvRequestGen: UInt64 = 0
 
     // Local JSON backup / restore state
     @State private var localBackups: [URL] = []
     @State private var exportedURL: URL?
     @State private var showBackupImporter = false
     @State private var pendingBackupData: Data?
+    @State private var pendingBackupName: String?
     @State private var backupInspection: BackupInspectionReport?
     @State private var backupRestoreResult: BackupRestoreResult?
     @State private var backupMessage: String?
     @State private var backupError: String?
     @State private var backupBusy = false
+    @State private var backupRequestGen: UInt64 = 0
     @State private var confirmRestore = false
 
     private var activeCNYAccounts: [LedgerAccount] {
         model.ledger.accounts.filter { !$0.archived && $0.currency == .CNY }
     }
 
+    private var accountNameById: [String: String] {
+        Dictionary(uniqueKeysWithValues: model.ledger.accounts.map { ($0.id, $0.name) })
+    }
+
     private func loadBackups() {
         localBackups = LedgerBackupService.listLocalBackups()
     }
 
+    private func recomputeCSVPreview(data: Data) {
+        csvRequestGen &+= 1
+        let gen = csvRequestGen
+        csvBusy = true
+        csvError = nil
+        csvPreview = nil
+        let snapshot = model.ledger
+        let preferredAccount = selectedAccountId.isEmpty ? nil : selectedAccountId
+        Task {
+            defer {
+                if csvRequestGen == gen { csvBusy = false }
+            }
+            do {
+                let preview = try await Task.detached(priority: .userInitiated) {
+                    try BillCSVImporter.preview(data: data, snapshot: snapshot, defaultAccountId: preferredAccount)
+                }.value
+                guard csvRequestGen == gen else { return }
+                csvPreview = preview
+            } catch {
+                guard csvRequestGen == gen else { return }
+                csvError = error.localizedDescription
+            }
+        }
+    }
+
     private func handleCSVFile(_ result: Result<URL, Error>) {
+        csvRequestGen &+= 1
+        let gen = csvRequestGen
         csvError = nil
         csvCommitReport = nil
+        csvPreview = nil
+        lastCSVData = nil
         switch result {
         case .failure(let err):
             csvError = err.localizedDescription
@@ -45,7 +82,9 @@ struct ImportBackupView: View {
             let snapshot = model.ledger
             let preferredAccount = selectedAccountId.isEmpty ? nil : selectedAccountId
             Task {
-                defer { csvBusy = false }
+                defer {
+                    if csvRequestGen == gen { csvBusy = false }
+                }
                 do {
                     let data = try await Task.detached(priority: .userInitiated) {
                         let granted = url.startAccessingSecurityScopedResource()
@@ -55,8 +94,11 @@ struct ImportBackupView: View {
                     let preview = try await Task.detached(priority: .userInitiated) {
                         try BillCSVImporter.preview(data: data, snapshot: snapshot, defaultAccountId: preferredAccount)
                     }.value
+                    guard csvRequestGen == gen else { return }
+                    lastCSVData = data
                     csvPreview = preview
                 } catch {
+                    guard csvRequestGen == gen else { return }
                     csvError = error.localizedDescription
                 }
             }
@@ -76,6 +118,7 @@ struct ImportBackupView: View {
                 }.value
                 csvCommitReport = report
                 csvPreview = nil
+                lastCSVData = nil
                 model.reload(sync: true)
             } catch {
                 csvError = error.localizedDescription
@@ -103,13 +146,21 @@ struct ImportBackupView: View {
     }
 
     private func inspectBackupURL(_ url: URL, securityScoped: Bool) {
+        backupRequestGen &+= 1
+        let gen = backupRequestGen
         backupError = nil
         backupMessage = nil
         backupRestoreResult = nil
+        pendingBackupData = nil
+        pendingBackupName = nil
+        backupInspection = nil
         backupBusy = true
         let snapshot = model.ledger
+        let fileName = url.lastPathComponent
         Task {
-            defer { backupBusy = false }
+            defer {
+                if backupRequestGen == gen { backupBusy = false }
+            }
             do {
                 let data = try await Task.detached(priority: .userInitiated) {
                     let granted = securityScoped ? url.startAccessingSecurityScopedResource() : false
@@ -119,9 +170,12 @@ struct ImportBackupView: View {
                 let report = await Task.detached(priority: .userInitiated) {
                     LedgerBackupService.inspect(data: data, against: snapshot)
                 }.value
+                guard backupRequestGen == gen else { return }
                 pendingBackupData = data
+                pendingBackupName = fileName
                 backupInspection = report
             } catch {
+                guard backupRequestGen == gen else { return }
                 backupError = error.localizedDescription
             }
         }
@@ -139,6 +193,7 @@ struct ImportBackupView: View {
                 }.value
                 backupRestoreResult = res
                 pendingBackupData = nil
+                pendingBackupName = nil
                 backupInspection = nil
                 model.reload(sync: true)
             } catch {
@@ -168,6 +223,14 @@ struct ImportBackupView: View {
                 selectedAccountId = first.id
             }
         }
+        .onChange(of: selectedAccountId) { oldValue, newValue in
+            guard oldValue != newValue else { return }
+            if let cachedData = lastCSVData {
+                recomputeCSVPreview(data: cachedData)
+            } else {
+                csvPreview = nil
+            }
+        }
         .fileImporter(
             isPresented: $showCSVImporter,
             allowedContentTypes: [.commaSeparatedText, .plainText],
@@ -189,13 +252,21 @@ struct ImportBackupView: View {
             case .success(let urls):
                 if let first = urls.first { inspectBackupURL(first, securityScoped: true) }
             case .failure(let err):
+                backupRequestGen &+= 1
+                pendingBackupData = nil
+                pendingBackupName = nil
+                backupInspection = nil
                 backupError = err.localizedDescription
             }
         }
         .confirmationDialog("确认从备份恢复账本？", isPresented: $confirmRestore) {
             Button("确认恢复并合并") { performRestore() }
         } message: {
-            Text("恢复前已通过 SHA-256 与全量内存预演校验，若遇任何异常原库保持 100% 不变。")
+            if let inspection = backupInspection {
+                Text("文件：\(pendingBackupName ?? "所选备份")\n预计新增 \(inspection.newAccountCount) 账户、\(inspection.newEntryCount) 流水、\(inspection.newRuleCount) 周期，更新 \(inspection.updatedCount) 项。全程单事务原子执行，失败则原库 100% 不变。")
+            } else {
+                Text("恢复前已通过 SHA-256 与全量内存预演校验，若遇任何异常原库保持 100% 不变。")
+            }
         }
     }
 
@@ -231,6 +302,7 @@ struct ImportBackupView: View {
                     }
                 }
                 .pickerStyle(.menu)
+                .disabled(csvBusy)
 
                 Button {
                     showCSVImporter = true
@@ -278,13 +350,17 @@ struct ImportBackupView: View {
                     }
                     .font(.caption.weight(.bold).monospacedDigit())
 
+                    let accNames = accountNameById
                     ForEach(preview.readyRows.prefix(5)) { row in
+                        let srcName = accNames[row.accountId] ?? row.accountId
+                        let dstName = row.targetAccountId.flatMap { accNames[$0] ?? $0 }
+                        let accountRoute = dstName.map { "\(srcName) → \($0)" } ?? srcName
                         HStack {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(row.merchant.isEmpty ? row.category : row.merchant)
                                     .font(.caption.weight(.semibold))
                                     .lineLimit(1)
-                                Text("\(row.businessDate) · \(LedgerFormat.entryTypeLabel(row.type)) · \(row.paymentMethodRaw)")
+                                Text("\(row.businessDate) · \(LedgerFormat.entryTypeLabel(row.type)) · 入账：\(accountRoute)")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -302,9 +378,12 @@ struct ImportBackupView: View {
                     }
 
                     HStack(spacing: 10) {
-                        Button("取消") { csvPreview = nil }
-                            .buttonStyle(.bordered)
-                            .buttonBorderShape(.capsule)
+                        Button("取消") {
+                            csvPreview = nil
+                            lastCSVData = nil
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
                         Button("确认导入 \(preview.readyRows.count) 笔") { commitCSVPreview() }
                             .buttonStyle(.borderedProminent)
                             .buttonBorderShape(.capsule)

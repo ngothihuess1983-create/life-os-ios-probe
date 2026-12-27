@@ -29,30 +29,41 @@ struct OverviewTicketFan: View {
         snapshot.entries.filter { !$0.voided && $0.businessDate.hasPrefix(monthPrefix) }
     }
 
-    private var dayTotals: LedgerTotals? { try? LedgerEngine.totals(dayEntries) }
-    private var monthTotals: LedgerTotals? { try? LedgerEngine.totals(monthEntries) }
+    private func totalsOutcome(_ entries: [LedgerEntry]) -> (totals: LedgerTotals?, overflowed: Bool) {
+        do {
+            return (try LedgerEngine.totals(entries), false)
+        } catch {
+            return (nil, true)
+        }
+    }
+
+    private var dayTotalsOutcome: (totals: LedgerTotals?, overflowed: Bool) { totalsOutcome(dayEntries) }
+    private var monthTotalsOutcome: (totals: LedgerTotals?, overflowed: Bool) { totalsOutcome(monthEntries) }
 
     private var hasDayExpense: Bool { dayEntries.contains { $0.type == .expense } }
     private var hasMonthExpense: Bool { monthEntries.contains { $0.type == .expense } }
     private var hasMonthIncome: Bool { monthEntries.contains { $0.type == .income } }
 
     private func metric(for mode: OverviewFocus) -> (value: String, icon: String, tint: Color, seal: String, foot: String) {
+        let dayRes = dayTotalsOutcome
+        let monthRes = monthTotalsOutcome
         switch mode {
         case .dayExpense:
-            let val = hasDayExpense ? LedgerFormat.money(dayTotals?.expenseCents) : "—"
-            let foot = dayTotals.map { "\(dayKey) · \($0.count) 笔收支" } ?? "\(dayKey) · 暂无收支"
+            let val = dayRes.overflowed ? "超出上限" : (hasDayExpense ? LedgerFormat.money(dayRes.totals?.expenseCents) : "—")
+            let foot = dayRes.overflowed ? "\(dayKey) · 汇总溢出" : (dayRes.totals.map { "\(dayKey) · \($0.count) 笔收支" } ?? "\(dayKey) · 暂无收支")
             return (val, "yensign", Ink.peach, "日支", foot)
         case .monthExpense:
-            let val = hasMonthExpense ? LedgerFormat.money(monthTotals?.expenseCents) : "—"
-            let foot = monthTotals.map { "\(monthPrefix) · 共 \($0.count) 笔收支" } ?? "\(monthPrefix) · 暂无收支"
+            let val = monthRes.overflowed ? "超出上限" : (hasMonthExpense ? LedgerFormat.money(monthRes.totals?.expenseCents) : "—")
+            let foot = monthRes.overflowed ? "\(monthPrefix) · 汇总溢出" : (monthRes.totals.map { "\(monthPrefix) · 共 \($0.count) 笔收支" } ?? "\(monthPrefix) · 暂无收支")
             return (val, "yensign", Ink.peach, "月支", foot)
         case .monthIncome:
-            let val = hasMonthIncome ? LedgerFormat.money(monthTotals?.incomeCents) : "—"
-            let foot = monthTotals.map { "\(monthPrefix) · 共 \($0.count) 笔收支" } ?? "\(monthPrefix) · 暂无收支"
+            let val = monthRes.overflowed ? "超出上限" : (hasMonthIncome ? LedgerFormat.money(monthRes.totals?.incomeCents) : "—")
+            let foot = monthRes.overflowed ? "\(monthPrefix) · 汇总溢出" : (monthRes.totals.map { "\(monthPrefix) · 共 \($0.count) 笔收支" } ?? "\(monthPrefix) · 暂无收支")
             return (val, "arrow.down.left", Ink.leaf, "收入", foot)
         case .monthNet:
-            let foot = monthTotals.map { "\(monthPrefix) · 净流入流出" } ?? "\(monthPrefix) · 暂无收支"
-            return (LedgerFormat.money(monthTotals?.netCents, signed: true), "scale.3d", Ink.blue, "结余", foot)
+            let val = monthRes.overflowed ? "超出上限" : LedgerFormat.money(monthRes.totals?.netCents, signed: true)
+            let foot = monthRes.overflowed ? "\(monthPrefix) · 汇总溢出" : (monthRes.totals.map { "\(monthPrefix) · 净流入流出" } ?? "\(monthPrefix) · 暂无收支")
+            return (val, "scale.3d", Ink.blue, "结余", foot)
         }
     }
 
@@ -200,7 +211,9 @@ enum DrawerFilter: String, CaseIterable, Identifiable {
 private struct DayEntryGroup: Identifiable {
     let dayKey: String
     let entries: [LedgerEntry]
+    let totalCount: Int
     let totals: LedgerTotals?
+    let totalsOverflowed: Bool
     var id: String { dayKey }
 }
 
@@ -241,27 +254,50 @@ struct OverviewDrawerView: View {
         filteredEntries.filter { $0.businessDate == dayKey }
     }
 
-    /// When viewing today, also surface settled future-due bills in the same month so they never vanish after 1-tap settle.
-    private var visibleEntries: [LedgerEntry] {
-        let base: [LedgerEntry]
+    /// Complete untruncated base entries for accurate per-day totals regardless of drawer collapse state.
+    private var fullBaseEntries: [LedgerEntry] {
         if selectedDayEntries.isEmpty {
-            base = filteredEntries
+            return filteredEntries
         } else if dayKey == todayKey {
             let monthPref = String(todayKey.prefix(7))
             let futureSameMonth = filteredEntries.filter { $0.businessDate > todayKey && $0.businessDate.hasPrefix(monthPref) }
-            base = futureSameMonth + selectedDayEntries
+            return futureSameMonth + selectedDayEntries
         } else {
-            base = selectedDayEntries
+            return selectedDayEntries
         }
-        return Array(base.prefix(expanded ? 24 : 4))
     }
 
-    private var groupedEntries: [DayEntryGroup] {
-        let byDay = Dictionary(grouping: visibleEntries, by: \.businessDate)
-        return byDay.keys.sorted(by: >).map { key in
-            let list = byDay[key] ?? []
-            return DayEntryGroup(dayKey: key, entries: list, totals: try? LedgerEngine.totals(list))
+    private var groupedEntries: (groups: [DayEntryGroup], shownCount: Int, totalCount: Int) {
+        let base = fullBaseEntries
+        let limit = expanded ? 24 : 4
+        let byDay = Dictionary(grouping: base, by: \.businessDate)
+        var remainingBudget = limit
+        var groups: [DayEntryGroup] = []
+        var shown = 0
+        for key in byDay.keys.sorted(by: >) {
+            guard remainingBudget > 0 else { break }
+            let fullDayList = byDay[key] ?? []
+            let slice = Array(fullDayList.prefix(remainingBudget))
+            remainingBudget -= slice.count
+            shown += slice.count
+            let totals: LedgerTotals?
+            let overflowed: Bool
+            do {
+                totals = try LedgerEngine.totals(fullDayList)
+                overflowed = false
+            } catch {
+                totals = nil
+                overflowed = true
+            }
+            groups.append(DayEntryGroup(
+                dayKey: key,
+                entries: slice,
+                totalCount: fullDayList.count,
+                totals: totals,
+                totalsOverflowed: overflowed
+            ))
         }
+        return (groups, shown, base.count)
     }
 
     /// Always anchor 「本月待办周期」 to `todayKey` so past-date browsing never mislabels old bills as upcoming.
@@ -275,13 +311,21 @@ struct OverviewDrawerView: View {
         return (try? LedgerEngine.due(snapshot, from: todayKey, through: end)) ?? []
     }
 
+    /// Deduplicates by rule ID and surfaces items currently inside their `remindDaysBefore` reminder window first.
     private var dedupedDue: [LedgerDue] {
         var seen = Set<String>()
         var out: [LedgerDue] = []
         for item in monthDueAll {
             if seen.insert(item.rule.id).inserted { out.append(item) }
         }
-        return out
+        return out.sorted { lhs, rhs in
+            let lOff = LedgerFormat.daysBetween(todayKey, lhs.date) ?? Int.max
+            let rOff = LedgerFormat.daysBetween(todayKey, rhs.date) ?? Int.max
+            let lRem = lOff >= 0 && lOff <= lhs.rule.remindDaysBefore
+            let rRem = rOff >= 0 && rOff <= rhs.rule.remindDaysBefore
+            if lRem != rRem { return lRem && !rRem }
+            return (lhs.date, lhs.rule.id) < (rhs.date, rhs.rule.id)
+        }
     }
 
     private var remainingExpenseSummary: (cnyCents: Int64?, quotedCount: Int, unquotedCount: Int, overflowed: Bool) {
@@ -363,7 +407,8 @@ struct OverviewDrawerView: View {
                 }
             }
 
-            if groupedEntries.isEmpty {
+            let grouped = groupedEntries
+            if grouped.groups.isEmpty {
                 VStack(spacing: 10) {
                     Text(snapshot.accounts.filter { !$0.archived }.isEmpty ? "先去钱包建个账户，就能开始出票根啦" : "这一筛选下还没有票根")
                         .font(.subheadline)
@@ -395,14 +440,23 @@ struct OverviewDrawerView: View {
                         .padding(.vertical, 9)
                         .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-                    ForEach(groupedEntries) { group in
+                    ForEach(grouped.groups) { group in
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
                                 Text(group.dayKey > todayKey ? "\(group.dayKey) · 提前入账" : group.dayKey)
                                     .font(.caption.weight(.bold).monospacedDigit())
                                     .foregroundStyle(.secondary)
+                                if group.entries.count < group.totalCount {
+                                    Text("(\(group.entries.count)/\(group.totalCount) 笔)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
                                 Spacer()
-                                if let t = group.totals {
+                                if group.totalsOverflowed {
+                                    Text("汇总超限")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.red)
+                                } else if let t = group.totals {
                                     HStack(spacing: 10) {
                                         if t.expenseCents > 0 {
                                             Text("支 \(LedgerFormat.money(t.expenseCents))")
@@ -433,6 +487,24 @@ struct OverviewDrawerView: View {
                                 .buttonStyle(.plain)
                             }
                         }
+                    }
+
+                    if grouped.shownCount < grouped.totalCount {
+                        let hiddenCount = grouped.totalCount - grouped.shownCount
+                        HStack {
+                            Text("还有 \(hiddenCount) 笔未展开（分组小计已按全量计算）")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if !expanded {
+                                Button("展开更多") {
+                                    withAnimation(reduce ? nil : .spring(duration: 0.36, bounce: 0.16)) { expanded = true }
+                                }
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(PaperPalette.accent(scheme))
+                            }
+                        }
+                        .padding(.horizontal, 4)
                     }
                 }
             }
@@ -480,16 +552,22 @@ struct OverviewDrawerView: View {
                     ForEach(dedupedDue.prefix(expanded ? 8 : 2)) { due in
                         let offset = LedgerFormat.daysBetween(todayKey, due.date) ?? 0
                         let isIncome = due.rule.direction == .income
+                        let inReminderWindow = offset >= 0 && offset <= due.rule.remindDaysBefore
                         let badgeColor = isIncome ? PaperPalette.sageInk(scheme) : PaperPalette.accent(scheme)
+                        let statusTag: String = {
+                            if isIncome { return offset == 0 ? "今日待入" : (inReminderWindow ? "提醒 · \(offset)天后" : "待入") }
+                            if offset == 0 { return "今日到期提醒" }
+                            return inReminderWindow ? "提前提醒 · \(offset)天后" : "\(offset) 天后"
+                        }()
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 6) {
                                     Text(due.rule.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                                    Text(isIncome ? "待入" : (offset == 0 ? "今天到期" : "\(offset) 天后"))
+                                    Text(statusTag)
                                         .font(.caption2.weight(.bold))
                                         .padding(.horizontal, 6).padding(.vertical, 2)
-                                        .background(badgeColor.opacity(0.14), in: Capsule())
-                                        .foregroundStyle(badgeColor)
+                                        .background(inReminderWindow ? badgeColor : badgeColor.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(inReminderWindow ? .white : badgeColor)
                                         .layoutPriority(1)
                                 }
                                 Text("\(LedgerFormat.shortDateLabel(due.date)) · \(accountById[due.rule.accountId]?.name ?? "账户") · \(LedgerFormat.cadenceLabel(due.rule.cadence))")

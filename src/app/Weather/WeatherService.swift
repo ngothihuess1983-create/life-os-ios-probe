@@ -126,6 +126,7 @@ struct WeatherDayForecast: Identifiable, Codable, Hashable, Sendable {
 struct WeatherReport: Codable, Equatable, Sendable {
     let cityName: String
     let sourceLabel: String
+    let modeKey: String?
     let latitude: Double
     let longitude: Double
     let temperatureC: Double
@@ -249,6 +250,10 @@ final class WeatherService: ObservableObject {
         UserDefaults.standard.object(forKey: "calendarWeatherEnabled") as? Bool ?? true
     }
 
+    private var currentModeKey: String {
+        selectedCity.map { "city:\($0.id)" } ?? "gps"
+    }
+
     /// Returns nil when no preview and no real report exists (lets PoolCalendar fall back to calm neutral ink-blue).
     var effectiveKind: SkyWeatherKind? {
         if let preview = previewKind { return preview }
@@ -256,10 +261,27 @@ final class WeatherService: ObservableObject {
         return report?.kind
     }
 
+    func handleNetworkToggle(enabled: Bool) {
+        if !enabled {
+            refreshGen &+= 1
+            refreshTask?.cancel()
+            refreshTask = nil
+            cancelPendingLocationWaits()
+            loading = false
+            statusNote = "日历天气已在设置中暂停联网"
+        } else {
+            Task { await refreshIfNeeded() }
+        }
+    }
+
     func chooseManualCity(_ city: WeatherCity) async {
         selectedCity = city
         if let data = try? JSONEncoder().encode(city) {
             UserDefaults.standard.set(data, forKey: cityKey)
+        }
+        if report?.modeKey != "city:\(city.id)" {
+            report = nil
+            UserDefaults.standard.removeObject(forKey: cacheKey)
         }
         await refresh(force: true)
     }
@@ -267,12 +289,18 @@ final class WeatherService: ObservableObject {
     func useSystemGPS() async {
         selectedCity = nil
         UserDefaults.standard.removeObject(forKey: cityKey)
+        if report?.modeKey != "gps" {
+            report = nil
+            UserDefaults.standard.removeObject(forKey: cacheKey)
+        }
         await refresh(force: true)
     }
 
     func refreshIfNeeded() async {
         guard isWeatherNetworkEnabled else { return }
-        if let existing = report, Date().timeIntervalSince(existing.updatedAt) < cacheTTL {
+        if let existing = report,
+           existing.modeKey == currentModeKey,
+           Date().timeIntervalSince(existing.updatedAt) < cacheTTL {
             return
         }
         await refresh(force: false)
@@ -311,6 +339,7 @@ final class WeatherService: ObservableObject {
         statusNote = ""
 
         let chosenCity = selectedCity
+        let modeKey = currentModeKey
         let task = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -323,17 +352,17 @@ final class WeatherService: ObservableObject {
                 if let city = chosenCity {
                     coord = (city.latitude, city.longitude, city.name, "手动选城")
                 } else {
-                    let (lat, lon) = try await self.requestSystemLocation()
+                    let (lat, lon) = try await self.requestSystemLocation(gen: gen)
                     try Task.checkCancellation()
                     let nearest = CityCatalog.nearest(latitude: lat, longitude: lon)
                     coord = (lat, lon, nearest?.name ?? "当前位置", "系统定位")
                 }
                 try Task.checkCancellation()
                 let fetched = try await self.fetchOpenMeteo(
-                    lat: coord.lat, lon: coord.lon, cityName: coord.label, source: coord.source
+                    lat: coord.lat, lon: coord.lon, cityName: coord.label, source: coord.source, modeKey: modeKey
                 )
                 try Task.checkCancellation()
-                guard self.refreshGen == gen else { return }
+                guard self.refreshGen == gen, self.isWeatherNetworkEnabled else { return }
                 self.report = fetched
                 self.statusNote = "已更新"
                 if let data = try? JSONEncoder().encode(fetched) {
@@ -352,7 +381,7 @@ final class WeatherService: ObservableObject {
         await task.value
     }
 
-    private func requestSystemLocation() async throws -> (Double, Double) {
+    private func requestSystemLocation(gen: UInt64) async throws -> (Double, Double) {
         var status = manager.authorizationStatus
         if status == .notDetermined {
             status = await withCheckedContinuation { continuation in
@@ -362,8 +391,8 @@ final class WeatherService: ObservableObject {
                 }
                 authContinuation = continuation
                 authTimeoutTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .seconds(15))
-                    guard let self, let pending = self.authContinuation else { return }
+                    do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                    guard !Task.isCancelled, let self, self.refreshGen == gen, let pending = self.authContinuation else { return }
                     self.authContinuation = nil
                     pending.resume(returning: self.manager.authorizationStatus)
                 }
@@ -371,6 +400,7 @@ final class WeatherService: ObservableObject {
             }
         }
         try Task.checkCancellation()
+        guard self.refreshGen == gen else { throw CancellationError() }
         guard status == .authorizedWhenInUse || status == .authorizedAlways else {
             throw NSError(domain: "LifeOSWeather", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "未开启系统定位权限，请点上方天气胶囊手动选城（绝不用 IP 猜测）。"
@@ -383,8 +413,8 @@ final class WeatherService: ObservableObject {
             }
             locationContinuation = continuation
             locationTimeoutTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(12))
-                guard let self, let pending = self.locationContinuation else { return }
+                do { try await Task.sleep(for: .seconds(12)) } catch { return }
+                guard !Task.isCancelled, let self, self.refreshGen == gen, let pending = self.locationContinuation else { return }
                 self.locationContinuation = nil
                 pending.resume(throwing: NSError(domain: "LifeOSWeather", code: 2, userInfo: [
                     NSLocalizedDescriptionKey: "系统定位超时，可在天气胶囊里直接搜索并选择城市。"
@@ -394,12 +424,14 @@ final class WeatherService: ObservableObject {
         }
     }
 
-    private func fetchOpenMeteo(lat: Double, lon: Double, cityName: String, source: String) async throws -> WeatherReport {
-        // Round coordinates to ~1.1 km precision before external weather lookup.
+    private func fetchOpenMeteo(lat: Double, lon: Double, cityName: String, source: String, modeKey: String) async throws -> WeatherReport {
+        // Round coordinates to ~1.1 km precision before external lookup AND before persisting local cache.
+        let roundedLat = (lat * 100).rounded() / 100
+        let roundedLon = (lon * 100).rounded() / 100
         var comps = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
         comps.queryItems = [
-            URLQueryItem(name: "latitude", value: String(format: "%.2f", lat)),
-            URLQueryItem(name: "longitude", value: String(format: "%.2f", lon)),
+            URLQueryItem(name: "latitude", value: String(format: "%.2f", roundedLat)),
+            URLQueryItem(name: "longitude", value: String(format: "%.2f", roundedLon)),
             URLQueryItem(name: "current", value: "temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day"),
             URLQueryItem(name: "daily", value: "weather_code,temperature_2m_max,temperature_2m_min"),
             URLQueryItem(name: "forecast_days", value: "7"),
@@ -426,8 +458,9 @@ final class WeatherService: ObservableObject {
         return WeatherReport(
             cityName: cityName,
             sourceLabel: source,
-            latitude: lat,
-            longitude: lon,
+            modeKey: modeKey,
+            latitude: roundedLat,
+            longitude: roundedLon,
             temperatureC: decoded.current.temperature_2m,
             apparentC: decoded.current.apparent_temperature,
             humidityPct: decoded.current.relative_humidity_2m,

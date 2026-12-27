@@ -26,6 +26,8 @@ final class LifeModel: ObservableObject {
     let db = ProbeStore.shared
     @Published var journal = Journal()
     @Published var ledger = LedgerSnapshot()
+    @Published var journalRevision: UInt64 = 0
+    @Published var ledgerRevision: UInt64 = 0
     @Published var editor: EditorRoute?
     @Published var ledgerEditor: LedgerEntryRoute?
     @Published var notice: String?
@@ -35,7 +37,7 @@ final class LifeModel: ObservableObject {
     private var reloadTask: Task<Void, Never>?
     private var midnightTask: Task<Void, Never>?
     private var lastAutoHealthPullAt: Date?
-    private var reading = false
+    private var activeHealthTask: Task<(String, String), Never>?
     private var syncPending = false
 
     init() {
@@ -86,7 +88,10 @@ final class LifeModel: ObservableObject {
                 guard let self, !Task.isCancelled else { return }
                 self.journal = result.0
                 self.ledger = result.1
+                self.journalRevision &+= 1
+                self.ledgerRevision &+= 1
                 self.widgetStatus = result.2
+                self.latchArchiveHighWaterFloors(journal: result.0, ledger: result.1)
                 if self.syncPending {
                     self.syncPending = false
                     await self.hub.syncNow()
@@ -95,6 +100,52 @@ final class LifeModel: ObservableObject {
                 if !Task.isCancelled { self?.notice = error.localizedDescription }
             }
         }
+    }
+
+    /// Monotonic high-water latch updated on every reload so in-place edits never reduce RPG attributes or level.
+    private func latchArchiveHighWaterFloors(journal: Journal, ledger: LedgerSnapshot) {
+        var recordedDays = Set<String>()
+        var buildPoints = 0
+        var curiosityPoints = 0
+        var distinctTags = Set<String>()
+        var profileLevel = 1
+
+        for ev in journal.records {
+            if ev.fact == .profile {
+                if let lv = ev.payload["level"]?.intValue { profileLevel = max(profileLevel, lv) }
+                continue
+            }
+            if !ev.businessDate.isEmpty { recordedDays.insert(ev.businessDate) }
+            if ev.fact == .milestone {
+                buildPoints += 3
+            } else if ev.fact == .life {
+                let tag = ev.payload["tag"]?.stringValue ?? ev.note
+                if tag == "build_project" || tag == "client_visit" || ev.note.contains("项目") || ev.note.contains("客户") {
+                    buildPoints += 2
+                } else {
+                    curiosityPoints += 1
+                }
+                if !tag.isEmpty { distinctTags.insert(tag) }
+            }
+        }
+        var distinctCategories = Set<String>()
+        for entry in ledger.entries where !entry.voided {
+            recordedDays.insert(entry.businessDate)
+            if !entry.category.isEmpty { distinctCategories.insert(entry.category) }
+        }
+
+        let defaults = UserDefaults.standard
+        let nextOrder = max(defaults.integer(forKey: "archive.floor.order"), recordedDays.count)
+        let nextBuild = max(defaults.integer(forKey: "archive.floor.build"), buildPoints)
+        let nextCuriosity = max(defaults.integer(forKey: "archive.floor.curiosity"),
+                                curiosityPoints + distinctTags.count + distinctCategories.count)
+        let computedLevel = max(1, 1 + (nextOrder + nextBuild + nextCuriosity) / 10)
+        let nextLevel = max(max(1, defaults.integer(forKey: "archive.floor.level")), profileLevel, computedLevel)
+
+        if nextOrder != defaults.integer(forKey: "archive.floor.order") { defaults.set(nextOrder, forKey: "archive.floor.order") }
+        if nextBuild != defaults.integer(forKey: "archive.floor.build") { defaults.set(nextBuild, forKey: "archive.floor.build") }
+        if nextCuriosity != defaults.integer(forKey: "archive.floor.curiosity") { defaults.set(nextCuriosity, forKey: "archive.floor.curiosity") }
+        if nextLevel != defaults.integer(forKey: "archive.floor.level") { defaults.set(nextLevel, forKey: "archive.floor.level") }
     }
 
     private func localizeError(_ error: Error) -> String {
@@ -133,6 +184,11 @@ final class LifeModel: ObservableObject {
     @discardableResult
     func saveLedgerEntry(_ entry: LedgerEntry, replacing version: String?) -> String? {
         apply(surfaceRootAlert: false) { _ = try db.save(.entry(entry), replacing: version) }
+    }
+
+    @discardableResult
+    func saveCapturedLedgerEntry(_ entry: LedgerEntry, draft: CaptureDraft) -> String? {
+        apply(surfaceRootAlert: false) { try db.saveCapture(entry, draft: draft) }
     }
 
     @discardableResult
@@ -198,9 +254,9 @@ final class LifeModel: ObservableObject {
         }
     }
 
-    /// Creates starter CNY accounts when no active account exists (handles all-archived wallets without ID collisions).
+    /// Creates starter CNY accounts whenever no active CNY account exists (even if foreign-currency accounts exist).
     func seedDefaultAccounts() {
-        guard ledger.accounts.allSatisfy(\.archived) else { return }
+        guard !ledger.accounts.contains(where: { !$0.archived && $0.currency == .CNY }) else { return }
         let existingIds = Set(ledger.accounts.map(\.id))
         let baseOrder = ledger.accounts.count
         let specs: [(String, String, AccountKind, String, String)] = [
@@ -222,7 +278,8 @@ final class LifeModel: ObservableObject {
         }
     }
 
-    func quickAddSmoke(on date: Date) {
+    @discardableResult
+    func quickAddSmoke(on date: Date) -> String? {
         apply {
             try db.record(.smoke, day: Day.key(date), fields: [
                 "count": .int(1), "source": .string("manual")
@@ -230,7 +287,8 @@ final class LifeModel: ObservableObject {
         }
     }
 
-    func addLifeStamp(_ preset: LifeStampPreset, on date: Date) {
+    @discardableResult
+    func addLifeStamp(_ preset: LifeStampPreset, on date: Date) -> String? {
         apply {
             try db.record(.life, day: Day.key(date), fields: [
                 "note": .string(preset.title), "tag": .string(preset.key), "source": .string("stamp")
@@ -238,7 +296,8 @@ final class LifeModel: ObservableObject {
         }
     }
 
-    func voidJournalEvent(_ event: SyncEvent) {
+    @discardableResult
+    func voidJournalEvent(_ event: SyncEvent) -> String? {
         apply {
             try db.record(.void, day: event.businessDate, fields: [
                 "voided_kind": .string(event.effectiveKind)
@@ -246,7 +305,8 @@ final class LifeModel: ObservableObject {
         }
     }
 
-    func setQuickMood(_ score: Int, on date: Date, replacing existing: SyncEvent?) {
+    @discardableResult
+    func setQuickMood(_ score: Int, on date: Date, replacing existing: SyncEvent?) -> String? {
         apply {
             var fields: [String: JSONValue] = [
                 "score": .number(score), "source": .string("manual")
@@ -263,7 +323,7 @@ final class LifeModel: ObservableObject {
         if !force, let last = lastAutoHealthPullAt, Date().timeIntervalSince(last) < 300 {
             return
         }
-        guard !reading else { return }
+        guard activeHealthTask == nil else { return }
         lastAutoHealthPullAt = Date()
         _ = await health(authorize: false)
         #else
@@ -274,21 +334,20 @@ final class LifeModel: ObservableObject {
     @discardableResult
     func health(authorize: Bool) async -> String {
         #if LIFEOS_FULL_TARGET && canImport(HealthKit)
-        if reading {
-            guard authorize else { return "error" }
-            // Wait briefly for an in-flight background pull to finish before presenting the HealthKit auth sheet.
-            for _ in 0..<25 where reading {
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-            if reading { return "error" }
+        if let existing = activeHealthTask {
+            let (priorStatus, _) = await existing.value
+            if !authorize { return priorStatus }
         }
-        reading = true
-        defer { reading = false }
         healthStatus = "正在读取…"
-        let (status, detail) = await HealthReader.pull(authorize: authorize)
+        let task = Task<(String, String), Never> {
+            await HealthReader.pull(authorize: authorize)
+        }
+        activeHealthTask = task
+        let (status, detail) = await task.value
+        activeHealthTask = nil
         healthStatus = detail
         if authorize && status == "ok" {
-            UserDefaults.standard.set(true, forKey: "healthKitAuthorizedOnce")
+            UserDefaults.standard.set(true, forKey: "healthKitAuthRequested")
         }
         reload(sync: authorize || status == "ok")
         return status
@@ -360,6 +419,9 @@ struct SettingsPage: View {
             }
             Section("联网与外观") {
                 Toggle("日历实时天气联网（Open-Meteo）", isOn: $weatherEnabled)
+                    .onChange(of: weatherEnabled) { _, enabled in
+                        WeatherService.shared.handleNetworkToggle(enabled: enabled)
+                    }
                 Toggle("日历「天光入池」Metal 天光着色", isOn: $weatherFXEnabled)
             }
             #if LIFEOS_FULL_TARGET && canImport(HealthKit)
@@ -373,7 +435,7 @@ struct SettingsPage: View {
             Section("睡眠") { Text("基础版可用快捷指令导入睡眠分钟。") }
             #endif
             Section("家庭局域网") {
-                TextField("Hub 地址", text: $hub.baseURLString)
+                TextField("Hub 地址（如 http://192.168.1.100:8787）", text: $hub.baseURLString)
                     .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
                 SecureField("配对密钥", text: $hub.token)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()

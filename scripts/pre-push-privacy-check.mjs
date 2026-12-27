@@ -11,7 +11,7 @@ import { resolve } from 'node:path';
 
 const FORBIDDEN_EXTENSIONS = /\.(sqlite|sqlite3|db|token|ipa|apk|mobileprovision|p12|cer|key|pem)$/i;
 const FORBIDDEN_PATTERNS = [
-  { name: 'personal_email', re: /\b(?:haolongxv3|ngothihuess1983|yu\w{3,}|sa\w{3,})@(?:gmail|163|qq)\.com\b/i },
+  { name: 'personal_email', re: /\b[A-Za-z0-9._%+-]+@(?:gmail|163|qq|outlook|icloud)\.com\b/i },
   { name: 'windows_abs_path', re: /(?:^|[\s"'`(])[A-Za-z]:\\(?:Users|AI)\\/i },
   { name: 'bearer_secret', re: /Bearer\s+[A-Za-z0-9_-]{24,}/ },
   { name: 'private_key_block', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
@@ -37,11 +37,11 @@ export function scanContent(relPath, content) {
 
 function selfTest() {
   const cases = [
-    ['src/a.swift', 'let x = "haolongxv3@gmail.com"', 'personal_email'],
-    ['src/b.swift', 'let p = "D:\\AI\\Projects\\life-os"', 'windows_abs_path'],
+    ['src/a.swift', 'let x = "synthetic.user@gmail.com"', 'personal_email'],
+    ['src/b.swift', 'let p = "C:\\Users\\demo\\project"', 'windows_abs_path'],
     ['src/c.swift', 'Authorization: Bearer AbCdEfGhIjKlMnOpQrStUvWxYz012345', 'bearer_secret'],
     ['hub.sqlite', 'binary', 'forbidden_extension'],
-    ['src/clean.swift', 'let host = "192.168.31.86"', null],
+    ['src/clean.swift', 'let host = "192.168.1.100"', null],
   ];
   for (const [file, text, expected] of cases) {
     const found = scanContent(file, text);

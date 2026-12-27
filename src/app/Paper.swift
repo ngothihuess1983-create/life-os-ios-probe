@@ -116,8 +116,8 @@ extension View {
 
 struct DateRuler: View {
     @Binding var date: Date
+    @GestureState private var dragState: (active: Bool, offset: CGFloat) = (false, 0)
     @State private var anchor: Date?
-    @GestureState private var drag: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduce
     private let pitch: CGFloat = 54
 
@@ -131,6 +131,7 @@ struct DateRuler: View {
     var body: some View {
         let cal = Day.calendar()
         let todayStart = cal.startOfDay(for: Date())
+        let drag = dragState.offset
         VStack(spacing: 10) {
             HStack {
                 Button { shift(-1) } label: { Image(systemName: "chevron.left").frame(width: 44, height: 44) }
@@ -166,18 +167,18 @@ struct DateRuler: View {
             .frame(height: 48).contentShape(Rectangle())
             .simultaneousGesture(
                 DragGesture(minimumDistance: 12)
-                    .updating($drag) { gesture, state, _ in
+                    .updating($dragState) { gesture, state, _ in
                         guard abs(gesture.translation.width) > abs(gesture.translation.height) * 1.2 else { return }
                         let start = cal.startOfDay(for: anchor ?? date)
                         let delta = gesture.translation.width
                         let steps = Int((delta / pitch).rounded())
                         let target = cal.startOfDay(for: Day.offset(-steps, from: start))
-                        state = target > todayStart ? 0 : delta - CGFloat(steps) * pitch
+                        state = (true, target > todayStart ? 0 : delta - CGFloat(steps) * pitch)
                     }
                     .onChanged { gesture in
                         guard abs(gesture.translation.width) > abs(gesture.translation.height) * 1.2 else { return }
                         let start = cal.startOfDay(for: anchor ?? date)
-                        anchor = start
+                        if anchor == nil { anchor = start }
                         let steps = Int((gesture.translation.width / pitch).rounded())
                         let target = cal.startOfDay(for: Day.offset(-steps, from: start))
                         date = min(target, todayStart)
@@ -186,8 +187,8 @@ struct DateRuler: View {
                         anchor = nil
                     }
             )
-            .onChange(of: drag) { _, newValue in
-                if newValue == 0 { anchor = nil }
+            .onChange(of: dragState.active) { _, isActive in
+                if !isActive { anchor = nil }
             }
         }
         .buttonStyle(.plain).sensoryFeedback(.selection, trigger: Day.key(date))

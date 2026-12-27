@@ -95,6 +95,35 @@ public struct WidgetSnapshot: Codable, Sendable, Equatable {
     public let todaySmokeCount: Int?
     public let todaySpendCents: Int?
     public let sleepMinutes: Int?
+
+    public init(
+        updatedAtMs: Int64,
+        businessDate: String,
+        hidden: Bool,
+        appliedCommands: [String],
+        todaySmokeCount: Int?,
+        todaySpendCents: Int?,
+        sleepMinutes: Int?
+    ) {
+        self.updatedAtMs = updatedAtMs
+        self.businessDate = businessDate
+        self.hidden = hidden
+        self.appliedCommands = appliedCommands
+        self.todaySmokeCount = todaySmokeCount
+        self.todaySpendCents = todaySpendCents
+        self.sleepMinutes = sleepMinutes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        updatedAtMs = try c.decode(Int64.self, forKey: .updatedAtMs)
+        businessDate = try c.decodeIfPresent(String.self, forKey: .businessDate) ?? ""
+        hidden = try c.decodeIfPresent(Bool.self, forKey: .hidden) ?? false
+        appliedCommands = try c.decodeIfPresent([String].self, forKey: .appliedCommands) ?? []
+        todaySmokeCount = try c.decodeIfPresent(Int.self, forKey: .todaySmokeCount)
+        todaySpendCents = try c.decodeIfPresent(Int.self, forKey: .todaySpendCents)
+        sleepMinutes = try c.decodeIfPresent(Int.self, forKey: .sleepMinutes)
+    }
 }
 
 /// Lightweight command file dropped by Widget/Intent into shared container inbox

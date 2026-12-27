@@ -23,7 +23,7 @@ def build_source(
     entitlements = []
     privacy = {
         "NSLocalNetworkUsageDescription": "Life OS 需要访问家庭局域网以与本机 Windows Hub 双向同步生活记录与实时通知。",
-        "NSLocationWhenInUseUsageDescription": "Life OS 仅通过设备系统定位获取经纬度用于日历天气，绝不使用 IP 定位，且不会上传位置至家庭 Hub。",
+        "NSLocationWhenInUseUsageDescription": "Life OS 仅通过设备系统定位获取约 1 公里精度经纬度，用于向 Open-Meteo 获取日历天气，绝不使用 IP 定位，且不会上传位置至家庭 Hub。",
     }
     if flavor == "full":
         entitlements = [
@@ -31,7 +31,7 @@ def build_source(
             "com.apple.developer.healthkit",
         ]
         privacy["NSHealthShareUsageDescription"] = (
-            "Life OS 只读睡眠、步数、活动能量与锻炼分钟，用于每日记录和趋势。配对后汇总值会同步到家庭局域网。"
+            "Life OS 只读睡眠（含分期）、步数、活动能量、锻炼分钟、站立小时、步行跑步距离与心率，用于每日记录和趋势。配对后汇总值会同步到家庭局域网。"
         )
 
     return {

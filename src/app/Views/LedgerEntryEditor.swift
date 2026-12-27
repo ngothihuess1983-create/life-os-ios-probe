@@ -13,6 +13,9 @@ struct LedgerEntryRoute: Identifiable {
     var prefillBrandKey: String? = nil
     var prefillSource: String? = nil
     var prefillNotice: String? = nil
+    var prefillCaptureDraft: CaptureDraft? = nil
+    var prefillEntryId: String? = nil
+    var restrictToCNY: Bool = false
 }
 
 /// Tactile Cungen-style receipt entry studio with live notched stub preview, custom rounded calculator keypad,
@@ -36,6 +39,7 @@ struct LedgerEntryEditor: View {
     @State private var errorMessage: String?
     @State private var confirmVoid = false
     @State private var keypadTick = 0
+    @State private var didSeedInitialAccounts = false
     @FocusState private var textInputFocused: Bool
 
     init(route: LedgerEntryRoute) {
@@ -55,8 +59,12 @@ struct LedgerEntryEditor: View {
         _date = State(initialValue: route.defaultDate)
     }
 
-    private var balances: [String: Int64] {
-        (try? LedgerEngine.balances(model.ledger)) ?? [:]
+    private var balanceResult: (values: [String: Int64]?, failed: Bool) {
+        do {
+            return (try LedgerEngine.balances(model.ledger), false)
+        } catch {
+            return (nil, true)
+        }
     }
 
     private var activeAccounts: [LedgerAccount] {
@@ -64,8 +72,9 @@ struct LedgerEntryEditor: View {
     }
 
     /// Always retains an existing entry's source account even if archived later, preventing silent reassignment.
+    /// When `route.restrictToCNY` is set (OCR receipts), restricts choices strictly to active CNY wallets.
     private var selectableSources: [LedgerAccount] {
-        var list = activeAccounts
+        var list = route.restrictToCNY ? activeAccounts.filter { $0.currency == .CNY } : activeAccounts
         if let existingId = route.entry?.accountId,
            !list.contains(where: { $0.id == existingId }),
            let archived = model.ledger.accounts.first(where: { $0.id == existingId }) {
@@ -74,15 +83,21 @@ struct LedgerEntryEditor: View {
         return list
     }
 
+    /// Never silently fall back to another account when a chosen `accountId` disappeared or was archived.
     private var sourceAccount: LedgerAccount? {
-        selectableSources.first { $0.id == accountId } ?? selectableSources.first
+        selectableSources.first { $0.id == accountId }
+    }
+
+    private var sourceAccountInvalidated: Bool {
+        !accountId.isEmpty && sourceAccount == nil
     }
 
     /// Always retains an existing entry's target account even if archived later.
     private var selectableTargets: [LedgerAccount] {
-        var list = activeAccounts.filter { $0.id != sourceAccount?.id }
+        let excludeId = sourceAccount?.id ?? accountId
+        var list = activeAccounts.filter { $0.id != excludeId }
         if let existingTarget = route.entry?.targetAccountId,
-           existingTarget != sourceAccount?.id,
+           existingTarget != excludeId,
            !list.contains(where: { $0.id == existingTarget }),
            let archived = model.ledger.accounts.first(where: { $0.id == existingTarget }) {
             list.insert(archived, at: 0)
@@ -91,7 +106,11 @@ struct LedgerEntryEditor: View {
     }
 
     private var targetAccount: LedgerAccount? {
-        selectableTargets.first { $0.id == targetAccountId } ?? (route.entry == nil ? selectableTargets.first : nil)
+        selectableTargets.first { $0.id == targetAccountId }
+    }
+
+    private var targetAccountInvalidated: Bool {
+        needsTarget && !targetAccountId.isEmpty && targetAccount == nil
     }
 
     private var needsTarget: Bool {
@@ -108,7 +127,7 @@ struct LedgerEntryEditor: View {
 
     private var isHistoricalForeignEdit: Bool {
         guard let old = route.entry else { return false }
-        return old.currency != .CNY || old.targetCents != nil
+        return old.currency != .CNY || old.targetCents != nil || sourceAccount?.currency != .CNY || targetAccount?.currency != .CNY
     }
 
     private func resolvedBrandKey(for cleanMerchant: String) -> String? {
@@ -130,14 +149,12 @@ struct LedgerEntryEditor: View {
         return old.type == type ? ruleId : nil
     }
 
-    /// Builds a validated `LedgerEntry`, preserving historical FX snapshots on edits unless currency shape changed or user opted in.
+    /// Builds a validated `LedgerEntry`, preserving source & target historical FX independently unless currency changed or user opted in.
     private func buildEntry(amountCents: Int64) throws -> LedgerEntry {
         guard let source = sourceAccount else { throw LedgerError.invalid }
         var resolvedTarget: LedgerAccount? = nil
         if needsTarget {
-            guard let target = selectableTargets.first(where: { $0.id == targetAccountId })
-                    ?? (route.entry == nil ? selectableTargets.first : nil),
-                  target.id != source.id else {
+            guard let target = targetAccount, target.id != source.id else {
                 throw LedgerError.invalid
             }
             resolvedTarget = target
@@ -147,50 +164,63 @@ struct LedgerEntryEditor: View {
         let cleanMerchant = merchant.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
         let brandKey = resolvedBrandKey(for: cleanMerchant)
+        let entryId = route.entry?.id ?? route.prefillEntryId ?? "ent-\(UUID().uuidString.lowercased())"
 
         if let old = route.entry, !refreshFXToToday {
-            let oldTargetCurrency = old.targetAccountId.flatMap { id in model.ledger.accounts.first { $0.id == id }?.currency }
-            let sameCurrencyShape = (old.currency == source.currency)
-                && (oldTargetCurrency == resolvedTarget?.currency)
-                && ((old.targetAccountId != nil) == (resolvedTarget != nil))
-
-            if sameCurrencyShape {
-                let fxRate = old.fxRateMicros
-                let base = try LedgerEngine.convert(amountCents, from: fxRate)
-                var targetRate: Int64? = nil
-                var targetCents: Int64? = nil
-                if let target = resolvedTarget, target.currency != source.currency {
-                    guard let lockedRate = old.targetRateMicros else { throw LedgerError.missingRate }
-                    targetRate = lockedRate
-                    targetCents = try LedgerEngine.convert(amountCents, from: fxRate, to: lockedRate)
-                }
-                let preserved = LedgerEntry(
-                    id: old.id,
-                    type: type,
-                    amountCents: amountCents,
-                    currency: source.currency,
-                    fxRateMicros: fxRate,
-                    baseCents: base,
-                    accountId: source.id,
-                    targetAccountId: resolvedTarget?.id,
-                    targetCents: targetCents,
-                    targetRateMicros: targetRate,
-                    category: cleanCategory,
-                    merchant: cleanMerchant,
-                    brandKey: brandKey,
-                    note: cleanNote,
-                    businessDate: Day.key(date),
-                    recurringRuleId: effectiveRecurringRuleId,
-                    source: old.source,
-                    voided: false
-                )
-                try LedgerEngine.validate(preserved, accounts: model.ledger.accounts)
-                return preserved
+            let sourceRate: Int64
+            if source.currency == .CNY {
+                sourceRate = LedgerEngine.scale
+            } else if old.currency == source.currency {
+                sourceRate = old.fxRateMicros
+            } else {
+                sourceRate = try LedgerEngine.quote(source.currency, in: model.ledger)
             }
+            let base = try LedgerEngine.convert(amountCents, from: sourceRate)
+
+            var targetRate: Int64? = nil
+            var targetCents: Int64? = nil
+            if let target = resolvedTarget, target.currency != source.currency {
+                let oldTargetCurrency = old.targetAccountId.flatMap { id in
+                    model.ledger.accounts.first { $0.id == id }?.currency
+                }
+                let resolvedTargetRate: Int64
+                if target.currency == .CNY {
+                    resolvedTargetRate = LedgerEngine.scale
+                } else if oldTargetCurrency == target.currency, let locked = old.targetRateMicros {
+                    resolvedTargetRate = locked
+                } else {
+                    resolvedTargetRate = try LedgerEngine.quote(target.currency, in: model.ledger)
+                }
+                targetRate = resolvedTargetRate
+                targetCents = try LedgerEngine.convert(amountCents, from: sourceRate, to: resolvedTargetRate)
+            }
+
+            let preserved = LedgerEntry(
+                id: entryId,
+                type: type,
+                amountCents: amountCents,
+                currency: source.currency,
+                fxRateMicros: sourceRate,
+                baseCents: base,
+                accountId: source.id,
+                targetAccountId: resolvedTarget?.id,
+                targetCents: targetCents,
+                targetRateMicros: targetRate,
+                category: cleanCategory,
+                merchant: cleanMerchant,
+                brandKey: brandKey,
+                note: cleanNote,
+                businessDate: Day.key(date),
+                recurringRuleId: effectiveRecurringRuleId,
+                source: old.source,
+                voided: false
+            )
+            try LedgerEngine.validate(preserved, accounts: model.ledger.accounts)
+            return preserved
         }
 
         let draft = LedgerEntry(
-            id: route.entry?.id ?? "ent-\(UUID().uuidString.lowercased())",
+            id: entryId,
             type: type,
             amountCents: amountCents,
             currency: source.currency,
@@ -210,51 +240,74 @@ struct LedgerEntryEditor: View {
         return try LedgerEngine.priced(draft, in: model.ledger)
     }
 
-    private var livePreviewEntry: LedgerEntry {
-        let cents = evaluatedCents ?? 0
-        if cents > 0, let valid = try? buildEntry(amountCents: cents) {
-            return valid
+    private enum PreviewOutcome {
+        case empty
+        case valid(LedgerEntry)
+        case missingRate
+        case overflow
+        case invalid
+    }
+
+    private var previewOutcome: PreviewOutcome {
+        guard let cents = evaluatedCents, cents > 0 else { return .empty }
+        do {
+            return .valid(try buildEntry(amountCents: cents))
+        } catch LedgerError.missingRate {
+            return .missingRate
+        } catch LedgerError.overflow {
+            return .overflow
+        } catch {
+            return .invalid
         }
-        let cleanMerchant = merchant.trimmingCharacters(in: .whitespacesAndNewlines)
-        return LedgerEntry(
-            id: route.entry?.id ?? "preview",
-            type: type,
-            amountCents: cents,
-            currency: sourceAccount?.currency ?? .CNY,
-            fxRateMicros: LedgerEngine.scale,
-            baseCents: cents,
-            accountId: sourceAccount?.id ?? "",
-            targetAccountId: needsTarget ? targetAccount?.id : nil,
-            category: needsTarget ? "" : category,
-            merchant: cleanMerchant,
-            brandKey: resolvedBrandKey(for: cleanMerchant),
-            note: note,
-            businessDate: Day.key(date),
-            source: route.entry?.source ?? route.prefillSource ?? "manual"
-        )
     }
 
     /// Names any missing currency quote accurately for cross-currency transfers/repayments.
     private func missingCurrencies(source: LedgerAccount, target: LedgerAccount?) -> [CurrencyCode] {
         var missing: [CurrencyCode] = []
-        if source.currency != .CNY, (try? LedgerEngine.quote(source.currency, in: model.ledger)) == nil {
+        let lockedSource = (route.entry != nil && !refreshFXToToday && route.entry?.currency == source.currency)
+        if !lockedSource && source.currency != .CNY, (try? LedgerEngine.quote(source.currency, in: model.ledger)) == nil {
             missing.append(source.currency)
         }
-        if let target, target.currency != .CNY, target.currency != source.currency,
-           (try? LedgerEngine.quote(target.currency, in: model.ledger)) == nil {
-            missing.append(target.currency)
+        if let target, target.currency != .CNY, target.currency != source.currency {
+            let oldTargetCur = route.entry?.targetAccountId.flatMap { id in
+                model.ledger.accounts.first { $0.id == id }?.currency
+            }
+            let lockedTarget = (route.entry != nil && !refreshFXToToday && oldTargetCur == target.currency && route.entry?.targetRateMicros != nil)
+            if !lockedTarget, (try? LedgerEngine.quote(target.currency, in: model.ledger)) == nil {
+                missing.append(target.currency)
+            }
         }
         return missing
     }
 
     private func saveEntry() {
+        guard !sourceAccountInvalidated else {
+            errorMessage = "原选账户已归档或不可用，请重新选择账户后再保存"
+            return
+        }
+        guard sourceAccount != nil else {
+            errorMessage = route.restrictToCNY ? "请先选择一个活跃人民币账户" : "请先选择一个账户"
+            return
+        }
+        if needsTarget {
+            guard !targetAccountInvalidated, targetAccount != nil else {
+                errorMessage = "请选择有效的转入/还款目标账户"
+                return
+            }
+        }
         guard let cents = evaluatedCents, cents > 0 else {
             errorMessage = "请输入大于 0 的有效金额"
             return
         }
         do {
             let entry = try buildEntry(amountCents: cents)
-            if let err = model.saveLedgerEntry(entry, replacing: route.expectedVersion) {
+            let err: String?
+            if let draft = route.prefillCaptureDraft, route.entry == nil {
+                err = model.saveCapturedLedgerEntry(entry, draft: draft)
+            } else {
+                err = model.saveLedgerEntry(entry, replacing: route.expectedVersion)
+            }
+            if let err {
                 errorMessage = err
             } else {
                 dismiss()
@@ -325,12 +378,33 @@ struct LedgerEntryEditor: View {
                                 .background(PaperPalette.accent(scheme).opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
                             }
 
-                            ReceiptStubCard(
-                                entry: livePreviewEntry,
-                                accountName: sourceAccount?.name ?? "账户",
-                                targetAccountName: targetAccount?.name,
-                                targetCurrency: targetAccount?.currency
-                            )
+                            if case .valid(let previewEntry) = previewOutcome {
+                                ReceiptStubCard(
+                                    entry: previewEntry,
+                                    accountName: sourceAccount?.name ?? "请选择账户",
+                                    targetAccountName: targetAccount?.name,
+                                    targetCurrency: targetAccount?.currency
+                                )
+                            } else {
+                                previewPlaceholderCard
+                            }
+
+                            if sourceAccountInvalidated {
+                                Label("原选账户已归档或变更，请在下方重新选择账户后再保存。", systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.red)
+                                    .padding(10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                            }
+                            if targetAccountInvalidated {
+                                Label("原选目标账户已归档或变更，请重新选择目标账户。", systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.red)
+                                    .padding(10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                            }
 
                             HStack(spacing: 6) {
                                 ForEach([LedgerType.expense, .income, .transfer, .repayment], id: \.self) { item in
@@ -384,20 +458,26 @@ struct LedgerEntryEditor: View {
                                             .font(.caption2)
                                             .foregroundStyle(PaperPalette.accent(scheme))
                                             .padding(.horizontal, 4)
-                                    } else if let target = targetAccount, needsTarget, target.currency != source.currency,
-                                              let previewCents = livePreviewEntry.targetCents {
+                                    } else if case .valid(let pricedPreview) = previewOutcome,
+                                              let target = targetAccount, needsTarget, target.currency != source.currency,
+                                              let previewCents = pricedPreview.targetCents {
                                         let rateNote: String = {
                                             if target.currency == .CNY {
-                                                return "源汇率 1 \(source.currency.rawValue) = \(LedgerFormat.formatMicros(livePreviewEntry.fxRateMicros)) CNY"
+                                                return "源汇率 1 \(source.currency.rawValue) = \(LedgerFormat.formatMicros(pricedPreview.fxRateMicros)) CNY"
                                             }
-                                            if let tRate = livePreviewEntry.targetRateMicros {
+                                            if let tRate = pricedPreview.targetRateMicros {
                                                 return "目标汇率 1 \(target.currency.rawValue) = \(LedgerFormat.formatMicros(tRate)) CNY"
                                             }
                                             return ""
                                         }()
-                                        Text("跨币种快照：\(LedgerFormat.money(livePreviewEntry.amountCents, currency: source.currency)) → \(LedgerFormat.money(previewCents, currency: target.currency))（\(rateNote)）")
+                                        Text("跨币种快照：\(LedgerFormat.money(pricedPreview.amountCents, currency: source.currency)) → \(LedgerFormat.money(previewCents, currency: target.currency))（\(rateNote)）")
                                             .font(.caption2)
                                             .foregroundStyle(PaperPalette.blueInk(scheme))
+                                            .padding(.horizontal, 4)
+                                    } else if case .overflow = previewOutcome {
+                                        Text("金额超出安全折算上限，请调小数值。")
+                                            .font(.caption2)
+                                            .foregroundStyle(.red)
                                             .padding(.horizontal, 4)
                                     }
                                 }
@@ -554,19 +634,54 @@ struct LedgerEntryEditor: View {
                 }
             }
             .onAppear {
-                if accountId.isEmpty, let first = selectableSources.first { accountId = first.id }
-                if targetAccountId.isEmpty, let second = selectableTargets.first { targetAccountId = second.id }
+                if !didSeedInitialAccounts {
+                    didSeedInitialAccounts = true
+                    if accountId.isEmpty, !route.restrictToCNY, let first = selectableSources.first {
+                        accountId = first.id
+                    } else if accountId.isEmpty, route.restrictToCNY, selectableSources.count == 1, let only = selectableSources.first {
+                        accountId = only.id
+                    }
+                    if targetAccountId.isEmpty, route.entry == nil, let second = selectableTargets.first {
+                        targetAccountId = second.id
+                    }
+                }
             }
             .onChange(of: model.ledger.accounts) { _, _ in
-                if accountId.isEmpty, let first = selectableSources.first { accountId = first.id }
-                if targetAccountId.isEmpty, let second = selectableTargets.first { targetAccountId = second.id }
+                if accountId.isEmpty, !route.restrictToCNY, let first = selectableSources.first {
+                    accountId = first.id
+                }
+                if targetAccountId.isEmpty, route.entry == nil, let second = selectableTargets.first {
+                    targetAccountId = second.id
+                }
             }
             .onChange(of: accountId) { _, _ in
-                if targetAccountId == accountId || (route.entry == nil && targetAccountId.isEmpty) {
-                    targetAccountId = selectableTargets.first?.id ?? ""
+                if targetAccountId == accountId {
+                    targetAccountId = ""
                 }
             }
         }
+    }
+
+    private var previewPlaceholderCard: some View {
+        let message: String = {
+            switch previewOutcome {
+            case .empty: return "输入金额并选定账户后实时预览票根"
+            case .missingRate: return "缺少对应外币汇率，暂无法折算人民币快照（绝不按 1:1 估算）"
+            case .overflow: return "金额超出安全计算上限"
+            case .invalid: return sourceAccount == nil ? "请在下方选定入账账户" : "请补全有效转入账户或金额"
+            case .valid: return ""
+            }
+        }()
+        return HStack(spacing: 10) {
+            Image(systemName: "ticket")
+                .foregroundStyle(PaperPalette.accent(scheme))
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+        .padding(14)
+        .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private var emptyAccountPrompt: some View {
@@ -576,11 +691,13 @@ struct LedgerEntryEditor: View {
             Image(systemName: "wallet.bifold")
                 .font(.system(size: 40))
                 .foregroundStyle(PaperPalette.accent(scheme))
-            Text("还没有可用账户")
+            Text(route.restrictToCNY ? "还没有活跃人民币账户" : "还没有可用账户")
                 .font(.headline)
-            Text(hasArchived
-                 ? "已有账户全部处于归档状态。可直接一键新建常用钱包，或返回「钱包」取消归档。"
-                 : "先一键建好常用钱包，就能立即开始复式记账与余额推演。")
+            Text(route.restrictToCNY
+                 ? "人民币截图识图不能误记进外币钱包，请先一键建好常用人民币钱包后再入账。"
+                 : (hasArchived
+                    ? "已有账户全部处于归档状态。可直接一键新建常用钱包，或返回「钱包」取消归档。"
+                    : "先一键建好常用钱包，就能立即开始复式记账与余额推演。"))
                 .font(.caption).foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             Button("一键建好常用钱包（微信/支付宝/储蓄卡/信用卡）") {
@@ -594,14 +711,17 @@ struct LedgerEntryEditor: View {
     }
 
     private func accountChipStrip(title: String, accounts: [LedgerAccount], selectedId: Binding<String>) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let br = balanceResult
+        return VStack(alignment: .leading, spacing: 6) {
             Text(title).font(.caption.weight(.bold)).foregroundStyle(.secondary)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(accounts) { acc in
                         let selected = selectedId.wrappedValue == acc.id
                         let preset = BrandCatalog.find(key: acc.iconKey)
-                        let bal = balances[acc.id] ?? acc.initialCents
+                        let balText: String = br.failed
+                            ? "待校验"
+                            : LedgerFormat.money(br.values?[acc.id], currency: acc.currency)
                         Button {
                             selectedId.wrappedValue = acc.id
                             textInputFocused = false
@@ -615,7 +735,7 @@ struct LedgerEntryEditor: View {
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(acc.archived ? "\(acc.name)（已归档）" : acc.name)
                                         .font(.caption.weight(.semibold))
-                                    Text(LedgerFormat.money(bal, currency: acc.currency))
+                                    Text(balText)
                                         .font(.system(size: 10, weight: .medium, design: .rounded))
                                         .monospacedDigit()
                                         .foregroundStyle(.secondary)
@@ -689,7 +809,20 @@ struct RecurringManagerSheet: View {
         Dictionary(uniqueKeysWithValues: model.ledger.accounts.map { ($0.id, $0.name) })
     }
 
+    /// Computes each active rule's real next unposted due date from `LedgerEngine.due` instead of raw `rule.nextDueDate`.
+    private var nextUnpostedDueByRule: [String: String] {
+        let start = Day.date(model.today) ?? Date()
+        let end = Day.offset(366, from: start)
+        let dueItems = (try? LedgerEngine.due(model.ledger, from: model.today, through: Day.key(end))) ?? []
+        var map: [String: String] = [:]
+        for item in dueItems where map[item.rule.id] == nil {
+            map[item.rule.id] = item.date
+        }
+        return map
+    }
+
     var body: some View {
+        let nextDueMap = nextUnpostedDueByRule
         NavigationStack {
             List {
                 if let inlineError {
@@ -709,6 +842,9 @@ struct RecurringManagerSheet: View {
                         ForEach(model.ledger.rules) { rule in
                             let snap = model.ledger
                             let expectedVer = snap.versions[LedgerChange.recurring(rule).entityId]
+                            let nextDue = rule.paused ? rule.nextDueDate : (nextDueMap[rule.id] ?? rule.nextDueDate)
+                            let daysUntil = LedgerFormat.daysBetween(model.today, nextDue)
+                            let inReminderWindow = !rule.paused && (daysUntil.map { $0 >= 0 && $0 <= rule.remindDaysBefore } ?? false)
                             HStack(spacing: 12) {
                                 Button {
                                     editRoute = RecurringEditRoute(rule: rule, expectedVersion: expectedVer)
@@ -728,9 +864,15 @@ struct RecurringManagerSheet: View {
                                                 Text("已暂停")
                                                     .font(.caption2.weight(.bold))
                                                     .foregroundStyle(.secondary)
+                                            } else if inReminderWindow {
+                                                Text(daysUntil == 0 ? "今日提醒" : "提前提醒中")
+                                                    .font(.caption2.weight(.bold))
+                                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                                    .background(PaperPalette.accent(scheme), in: Capsule())
+                                                    .foregroundStyle(.white)
                                             }
                                         }
-                                        Text("\(LedgerFormat.cadenceLabel(rule.cadence)) · 下次 \(rule.nextDueDate) · \(accountNames[rule.accountId] ?? "账户")")
+                                        Text("\(LedgerFormat.cadenceLabel(rule.cadence)) · 下次未结算 \(nextDue) · \(accountNames[rule.accountId] ?? "账户")")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
@@ -834,8 +976,8 @@ private struct RecurringRuleEditorSheet: View {
         let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { errorMessage = "请填写名称（如 房租 / iCloud / 工资）"; return }
         guard let cents = LedgerFormat.parseCents(amountText), cents > 0 else { errorMessage = "请输入有效金额"; return }
-        guard let acc = selectableAccounts.first(where: { $0.id == accountId }) ?? selectableAccounts.first else {
-            errorMessage = "请先创建账户"
+        guard let acc = selectableAccounts.first(where: { $0.id == accountId }) else {
+            errorMessage = accountId.isEmpty ? "请先选择一个账户" : "原选账户已归档或不可用，请重新选择账户后再保存"
             return
         }
         let cadence: BillCadence
@@ -916,7 +1058,13 @@ private struct RecurringRuleEditorSheet: View {
                         Stepper("间隔：每 \(intervalDays) 天", value: $intervalDays, in: 1...365)
                     }
                     DatePicker("下次日期", selection: $nextDate, displayedComponents: .date)
-                    Stepper("提前 \(remindDays) 天提醒", value: $remindDays, in: 0...30)
+                    Stepper("提前 \(remindDays) 天在待办抽屉标红提醒", value: $remindDays, in: 0...30)
+                }
+
+                if !accountId.isEmpty && !selectableAccounts.contains(where: { $0.id == accountId }) {
+                    Text("原选账户已归档或变更，请在上方重新选择账户后再保存。")
+                        .foregroundStyle(.red)
+                        .font(.caption)
                 }
 
                 if let errorMessage {

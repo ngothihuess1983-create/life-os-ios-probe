@@ -183,12 +183,12 @@ enum LedgerFormat {
         return out
     }
 
-    /// Parses up to 2 decimal places into exact minor units (cents), bounded by JS sync-v1 safe int limit.
+    /// Parses up to 2 decimal places into exact minor units (cents), strictly validating thousand grouping
+    /// (never blindly stripping commas like "12,34" which would amplify 100x).
     static func parseCents(_ raw: String, allowNegative: Bool = false) -> Int64? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: ",", with: "")
-            .replacingOccurrences(of: "，", with: "")
-        guard !trimmed.isEmpty else { return nil }
+        let half = raw.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? raw
+        let trimmed = half.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 32 else { return nil }
         var body = trimmed
         var negative = false
         if body.hasPrefix("-") {
@@ -198,10 +198,11 @@ enum LedgerFormat {
         } else if body.hasPrefix("+") {
             body.removeFirst()
         }
-        guard body.range(of: #"^[0-9]{1,12}([.][0-9]{1,2})?\z"#, options: .regularExpression) != nil else {
+        guard body.range(of: #"^(?:[0-9]{1,12}|[0-9]{1,3}(?:,[0-9]{3}){1,3})(?:\.[0-9]{1,2})?\z"#, options: .regularExpression) != nil else {
             return nil
         }
-        let parts = body.split(separator: ".", omittingEmptySubsequences: false)
+        let cleaned = body.replacingOccurrences(of: ",", with: "")
+        let parts = cleaned.split(separator: ".", omittingEmptySubsequences: false)
         guard let whole = Int64(parts[0]) else { return nil }
         let fracText = parts.count == 2 ? String(parts[1]) : ""
         let padded = (fracText + "00").prefix(2)
@@ -210,6 +211,7 @@ enum LedgerFormat {
         guard !overflow1 else { return nil }
         let (total, overflow2) = scaled.addingReportingOverflow(frac)
         guard !overflow2, total <= maxSafeInt else { return nil }
+        if negative && total == 0 { return 0 }
         return negative ? -total : total
     }
 
@@ -434,24 +436,41 @@ enum AccountPhotoStore {
         return dir
     }
 
+    private static func downscaleUIImage(_ image: UIImage, maxPixels: CGFloat = 256) -> UIImage {
+        let size = image.size
+        let maxSide = max(size.width, size.height)
+        guard maxSide > maxPixels, maxSide > 0 else { return image }
+        let ratio = maxPixels / maxSide
+        let target = CGSize(width: max(1, (size.width * ratio).rounded()), height: max(1, (size.height * ratio).rounded()))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+    }
+
     static func saveDownscaled(_ data: Data, accountId: String) async throws -> String {
         try await Task.detached(priority: .userInitiated) {
             let dir = try directory()
             let filename = "\(accountId)-\(UUID().uuidString.prefix(8)).jpg"
             var url = dir.appendingPathComponent(filename, isDirectory: false)
             let output: Data
+            let cached: UIImage
             if let src = CGImageSourceCreateWithData(data as CFData, nil),
                let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: 256
-               ] as CFDictionary),
-               let jpeg = UIImage(cgImage: thumb).jpegData(compressionQuality: 0.82) {
+               ] as CFDictionary) {
+                let uiThumb = UIImage(cgImage: thumb)
+                guard let jpeg = uiThumb.jpegData(compressionQuality: 0.82) else { throw JournalError.invalid }
                 output = jpeg
-                holder.cache.setObject(UIImage(cgImage: thumb), forKey: filename as NSString)
-            } else if let img = UIImage(data: data), let jpeg = img.jpegData(compressionQuality: 0.78) {
+                cached = uiThumb
+            } else if let rawImg = UIImage(data: data) {
+                let shrunk = downscaleUIImage(rawImg, maxPixels: 256)
+                guard let jpeg = shrunk.jpegData(compressionQuality: 0.78) else { throw JournalError.invalid }
                 output = jpeg
-                holder.cache.setObject(img, forKey: filename as NSString)
+                cached = shrunk
             } else {
                 throw JournalError.invalid
             }
@@ -459,6 +478,7 @@ enum AccountPhotoStore {
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             try? url.setResourceValues(values)
+            holder.cache.setObject(cached, forKey: filename as NSString)
             return filename
         }.value
     }
@@ -474,8 +494,21 @@ enum AccountPhotoStore {
         return await Task.detached(priority: .utility) {
             guard let dir = try? directory() else { return nil }
             let url = dir.appendingPathComponent(filename, isDirectory: false)
-            guard let data = try? Data(contentsOf: url), let img = UIImage(data: data) else { return nil }
-            holder.cache.setObject(img, forKey: filename as NSString)
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            let img: UIImage?
+            if let src = CGImageSourceCreateWithData(data as CFData, nil),
+               let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 256
+               ] as CFDictionary) {
+                img = UIImage(cgImage: thumb)
+            } else if let raw = UIImage(data: data) {
+                img = downscaleUIImage(raw, maxPixels: 256)
+            } else {
+                img = nil
+            }
+            if let img { holder.cache.setObject(img, forKey: filename as NSString) }
             return img
         }.value
     }

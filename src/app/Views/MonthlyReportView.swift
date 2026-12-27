@@ -37,15 +37,30 @@ struct MonthlyReportView: View {
     private var calendar: Calendar { Day.calendar() }
     private var monthPrefix: String { LedgerFormat.monthPrefix(of: anchorMonth) }
 
+    private func totalsOutcome(_ entries: [LedgerEntry]) -> (totals: LedgerTotals?, overflowed: Bool) {
+        do {
+            return (try LedgerEngine.totals(entries), false)
+        } catch {
+            return (nil, true)
+        }
+    }
+
+    private var elapsedCap: String {
+        calendar.isDate(anchorMonth, equalTo: Date(), toGranularity: .month) ? model.today : "\(monthPrefix)-31"
+    }
+
     private var monthEntries: [LedgerEntry] {
         model.ledger.entries.filter { !$0.voided && $0.businessDate.hasPrefix(monthPrefix) }
     }
 
     private var monthExpenses: [LedgerEntry] { LedgerEngine.spending(monthEntries) }
+    private var elapsedMonthExpenses: [LedgerEntry] { monthExpenses.filter { $0.businessDate <= elapsedCap } }
+    private var futureMonthExpenseCount: Int { monthExpenses.filter { $0.businessDate > elapsedCap }.count }
     private var monthIncomes: [LedgerEntry] { monthEntries.filter { $0.type == .income } }
-    private var monthTotals: LedgerTotals? { try? LedgerEngine.totals(monthEntries) }
-    private var expenseTotals: LedgerTotals? { try? LedgerEngine.totals(monthExpenses) }
-    private var incomeTotals: LedgerTotals? { try? LedgerEngine.totals(monthIncomes) }
+    private var monthTotalsResult: (totals: LedgerTotals?, overflowed: Bool) { totalsOutcome(monthEntries) }
+    private var expenseTotalsResult: (totals: LedgerTotals?, overflowed: Bool) { totalsOutcome(monthExpenses) }
+    private var elapsedExpenseTotalsResult: (totals: LedgerTotals?, overflowed: Bool) { totalsOutcome(elapsedMonthExpenses) }
+    private var incomeTotalsResult: (totals: LedgerTotals?, overflowed: Bool) { totalsOutcome(monthIncomes) }
 
     private var internalMoves: [LedgerEntry] {
         monthEntries.filter { $0.type == .transfer || $0.type == .repayment }
@@ -74,15 +89,16 @@ struct MonthlyReportView: View {
     }
 
     private var loggedExpenseDayCount: Int {
-        let elapsedCap = calendar.isDate(anchorMonth, equalTo: Date(), toGranularity: .month) ? model.today : "\(monthPrefix)-31"
-        return Set(monthExpenses.map(\.businessDate).filter { $0 <= elapsedCap }).count
+        Set(elapsedMonthExpenses.map(\.businessDate)).count
     }
 
-    /// Daily average strictly across logged expense days — missing days never drag down the average.
-    private var loggedDailyAverageCents: Int64? {
-        let count = Set(monthExpenses.map(\.businessDate)).count
-        guard count > 0, let total = expenseTotals?.expenseCents, total > 0 else { return nil }
-        return total / Int64(count)
+    /// Daily average strictly across elapsed logged expense days (numerator & denominator match 1:1, excluding future-dated entries).
+    private var loggedDailyAverage: (cents: Int64?, overflowed: Bool) {
+        let elapsedRes = elapsedExpenseTotalsResult
+        if elapsedRes.overflowed { return (nil, true) }
+        let count = loggedExpenseDayCount
+        guard count > 0, let total = elapsedRes.totals?.expenseCents, total > 0 else { return (nil, false) }
+        return (total / Int64(count), false)
     }
 
     private var buckets: [DestinationBucket] {
@@ -98,7 +114,8 @@ struct MonthlyReportView: View {
                 return "未填商户"
             }
         }
-        let grandTotal = Double(max(1, expenseTotals?.expenseCents ?? 1))
+        let grandRes = expenseTotalsResult
+        let grandTotal = (!grandRes.overflowed ? grandRes.totals?.expenseCents : nil).map { Double(max(1, $0)) }
         return grouped.map { title, items -> DestinationBucket in
             var sum: Int64? = 0
             for e in items {
@@ -111,7 +128,10 @@ struct MonthlyReportView: View {
             let brand: String? = dimension == .merchant
                 ? (items.compactMap(\.brandKey).first ?? BrandCatalog.matchMerchant(title)?.key)
                 : nil
-            let share = sum.map { min(1.0, Double($0) / grandTotal) } ?? 0
+            let share: Double = {
+                guard let total = sum, let grandTotal else { return 0 }
+                return min(1.0, Double(total) / grandTotal)
+            }()
             return DestinationBucket(
                 key: "\(dimension.rawValue):\(title)",
                 title: title,
@@ -207,6 +227,10 @@ struct MonthlyReportView: View {
 
     private var summaryTicket: some View {
         let unloggedDays = max(0, elapsedDayCount - loggedExpenseDayCount)
+        let expRes = expenseTotalsResult
+        let incRes = incomeTotalsResult
+        let monthRes = monthTotalsResult
+        let avgRes = loggedDailyAverage
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("\(monthPrefix) 收支口径（人民币）")
@@ -225,7 +249,7 @@ struct MonthlyReportView: View {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("本月支出").font(.caption).foregroundStyle(.secondary)
-                    Text(monthExpenses.isEmpty ? "—" : LedgerFormat.money(expenseTotals?.expenseCents))
+                    Text(expRes.overflowed ? "超范围" : (monthExpenses.isEmpty ? "—" : LedgerFormat.money(expRes.totals?.expenseCents)))
                         .font(.system(size: 32, weight: .heavy, design: .rounded))
                         .monospacedDigit()
                         .lineLimit(1)
@@ -235,7 +259,7 @@ struct MonthlyReportView: View {
                 Spacer(minLength: 6)
                 VStack(alignment: .trailing, spacing: 3) {
                     Text("本月收入").font(.caption).foregroundStyle(.secondary)
-                    Text(monthIncomes.isEmpty ? "—" : LedgerFormat.money(incomeTotals?.incomeCents))
+                    Text(incRes.overflowed ? "超范围" : (monthIncomes.isEmpty ? "—" : LedgerFormat.money(incRes.totals?.incomeCents)))
                         .font(.system(size: 22, weight: .bold, design: .rounded))
                         .monospacedDigit()
                         .lineLimit(1)
@@ -249,14 +273,14 @@ struct MonthlyReportView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("本月结余").font(.caption2).foregroundStyle(.secondary)
-                    Text(LedgerFormat.money(monthTotals?.netCents, signed: true))
+                    Text(monthRes.overflowed ? "超范围" : LedgerFormat.money(monthRes.totals?.netCents, signed: true))
                         .font(.subheadline.weight(.bold).monospacedDigit())
                         .lineLimit(1).minimumScaleFactor(0.75)
                 }
                 Spacer()
                 VStack(alignment: .center, spacing: 2) {
                     Text("已记日均").font(.caption2).foregroundStyle(.secondary)
-                    Text(LedgerFormat.money(loggedDailyAverageCents))
+                    Text(avgRes.overflowed ? "超范围" : LedgerFormat.money(avgRes.cents))
                         .font(.subheadline.weight(.bold).monospacedDigit())
                         .lineLimit(1).minimumScaleFactor(0.75)
                 }
@@ -267,6 +291,12 @@ struct MonthlyReportView: View {
                         .font(.subheadline.weight(.semibold).monospacedDigit())
                         .lineLimit(1)
                 }
+            }
+
+            if futureMonthExpenseCount > 0 {
+                Text("已记日均与趋势按截至今日口径计算；本月另含 \(futureMonthExpenseCount) 笔未来提前入账支出。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(18)
@@ -395,7 +425,7 @@ struct MonthlyReportView: View {
     private func destinationRow(_ bucket: DestinationBucket) -> some View {
         let brand = dimension == .merchant ? BrandCatalog.find(key: bucket.brandKey) : nil
         let accent = brand.map { PaperPalette.adaptiveTint(hex: $0.colorHex, scheme: scheme) } ?? PaperPalette.accent(scheme)
-        let pct = bucket.totalCents == nil ? "超范围" : String(format: "%.1f%%", bucket.share * 100)
+        let pct = (bucket.totalCents == nil || expenseTotalsResult.overflowed) ? "超范围" : String(format: "%.1f%%", bucket.share * 100)
         return VStack(spacing: 8) {
             HStack(spacing: 10) {
                 ZStack {
