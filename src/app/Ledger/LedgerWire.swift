@@ -78,7 +78,8 @@ extension LedgerChange {
         case .entry(let e):
             guard SyncEvent.validID(e.id) else { throw LedgerError.invalid }
             try LedgerEngine.validate(e, accounts: book.accounts)
-            if let old = book.entries.first(where: { $0.id == e.id }) {
+            let old = book.entries.first(where: { $0.id == e.id })
+            if let old {
                 guard !old.voided else { throw LedgerError.invalid }
                 if e.voided {
                     var expected = old
@@ -88,7 +89,10 @@ extension LedgerChange {
             } else if e.voided { throw LedgerError.invalid }
             updated.entries.removeAll { $0.id == e.id }
             if !e.voided, let id = e.recurringRuleId {
-                guard book.rules.contains(where: {
+                // The rule must match only when an occurrence is first linked. A posted occurrence is
+                // history: moving the rule to another account later must not lock its edits.
+                let posted = old?.recurringRuleId == id && old?.type == e.type
+                guard posted || book.rules.contains(where: {
                     $0.id == id && $0.accountId == e.accountId && $0.direction.rawValue == e.type.rawValue
                 }), !updated.entries.contains(where: {
                     !$0.voided && $0.recurringRuleId == id && $0.businessDate == e.businessDate

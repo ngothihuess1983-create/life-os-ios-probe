@@ -210,7 +210,7 @@ public final class ProbeStore: @unchecked Sendable {
                     FROM ledger_entries WHERE voided=0 AND type IN ('income','expense') GROUP BY business_date;
                 """)
             let entities = try String.fetchAll(db, sql: "SELECT DISTINCT entity_id FROM events WHERE kind LIKE 'ledger.%'")
-            for entity in entities { try Self.refreshLedger(db, entity: entity) }
+            for entity in entities { try Self.refreshLedger(db, entity: entity, strict: false) }
         }
         try migrator.migrate(pool)
     }
@@ -419,7 +419,9 @@ public final class ProbeStore: @unchecked Sendable {
                     arguments: [origin, cursor]
                 )
             }
-            for entity in changedEntities.sorted() { try Self.refreshLedger(db, entity: entity) }
+            // Remote events are already committed on the Hub. Never let one unprojectable row roll
+            // back the page, or every later sync would replay the same failure forever.
+            for entity in changedEntities.sorted() { try Self.refreshLedger(db, entity: entity, strict: false) }
             return addedIds.count
         }
     }
@@ -639,12 +641,18 @@ public final class ProbeStore: @unchecked Sendable {
         let day = Day.key(now)
         let book = try journal()
         let hidden = UserDefaults.standard.bool(forKey: "privateMode")
+        var spend: Int? = nil
+        if !hidden {
+            let legacy = book.value(.expense, day: day)
+            // A ledger read or overflow must not freeze smoke/sleep widgets; legacy P0/P1 spend survives.
+            spend = (try? LedgerEngine.daySpend(legacy: legacy, entries: ledgerSnapshot().entries, day: day)) ?? legacy
+        }
         let snapshot = WidgetSnapshot(
             updatedAtMs: Int64(now.timeIntervalSince1970 * 1000),
             businessDate: day, hidden: hidden,
             appliedCommands: consumed.map { $0.1.commandId },
             todaySmokeCount: hidden ? nil : book.value(.smoke, day: day),
-            todaySpendCents: hidden ? nil : book.value(.expense, day: day),
+            todaySpendCents: spend,
             sleepMinutes: hidden ? nil : book.value(.sleep, day: day)
         )
         _ = try SnapshotStore.writeSnapshot(snapshot)
@@ -708,7 +716,9 @@ extension ProbeStore: LedgerRepository {
     }
 
     // Never choose a winner by timestamp. The original heads remain available to Journal.resolve.
-    private static func refreshLedger(_ db: Database, entity: String) throws {
+    // Local writes stay strict and roll back. Remote/migrated history that cannot be projected keeps
+    // its event and leaves the row absent, exactly like an unresolved conflict.
+    private static func refreshLedger(_ db: Database, entity: String, strict: Bool = true) throws {
         guard let colon = entity.firstIndex(of: ":") else { return }
         let id = String(entity[entity.index(after: colon)...])
         let table: String
@@ -725,11 +735,17 @@ extension ProbeStore: LedgerRepository {
               event.effectiveKind.hasPrefix("ledger.") ||
               (event.effectiveKind == "record.void" && event.payload["voided_kind"]?.stringValue == "ledger.entry")
         else { return }
-        let change = try LedgerChange.decode(kind: event.effectiveKind, payload: event.payload)
-        guard change.entityId == entity, SyncEvent.validID(id) else { throw LedgerError.invalid }
-        let body = try encodeJSON(change.payload())
-        try db.execute(sql: "INSERT INTO \(table)(id,event_id,body) VALUES (?,?,?)",
-                       arguments: [id, event.eventId, body])
+        do {
+            let change = try LedgerChange.decode(kind: event.effectiveKind, payload: event.payload)
+            guard change.entityId == entity, SyncEvent.validID(id) else { throw LedgerError.invalid }
+            let body = try encodeJSON(change.payload())
+            // A CHECK failure aborts only this statement; the surrounding transaction stays usable.
+            try db.execute(sql: "INSERT INTO \(table)(id,event_id,body) VALUES (?,?,?)",
+                           arguments: [id, event.eventId, body])
+        } catch {
+            if strict { throw error }
+            return
+        }
         if table == "accounts" {
             try db.execute(sql: """
                 UPDATE accounts SET custom_photo_path=(SELECT value FROM meta WHERE key='photo:' || accounts.id)

@@ -447,3 +447,153 @@ test('frozen sync-v1 ledger replay, exact nine fields, edits, void, invalid pare
         assert.deepEqual(send([]).response.events,events);
     }
 });
+
+test('widget v3 spend unification combines CNY base_cents with legacy spend safely and respects privateMode', () => {
+    const engine = read('src/app/Ledger/LedgerEngine.swift');
+    function checkWidgetSpend(storeSrc, engineSrc) {
+        const daySpendBlock = engineSrc.match(/static func daySpend\([\s\S]*?\n    \}/)?.[0] ?? '';
+        assert(storeSrc.includes('if !hidden {'));
+        assert(storeSrc.includes('LedgerEngine.daySpend(legacy: legacy, entries: ledgerSnapshot().entries, day: day)'));
+        assert(storeSrc.includes('todaySpendCents: spend'));
+        assert(daySpendBlock.includes('static func daySpend(legacy: Int?, entries: [LedgerEntry], day: String) throws -> Int?'));
+        assert(daySpendBlock.includes('Int(exactly: ledger.expenseCents)'));
+        assert(daySpendBlock.includes('legacy.addingReportingOverflow(cents)'));
+    }
+    checkWidgetSpend(store, engine);
+    assert.throws(() => checkWidgetSpend(store.replace('LedgerEngine.daySpend(', 'legacyOnly('), engine));
+    assert.throws(() => checkWidgetSpend(store.replace('if !hidden {', 'if true {'), engine));
+    assert.throws(() => checkWidgetSpend(store, engine.replace('Int(exactly: ledger.expenseCents)', 'Int(ledger.expenseCents)')));
+    assert.throws(() => checkWidgetSpend(store, engine.replace('legacy.addingReportingOverflow(cents)', '(legacy + cents, false)')));
+
+    // Verify SQLite ledger_daily excludes income/transfers/repayments/voided and sums CNY base_cents.
+    const db = migrated();
+    const {add, events} = stream();
+    add('accounts', account('a', 10000));
+    add('accounts', account('b', 0));
+    add('accounts', account('usd', 1000, 'USD'));
+    add('ledger_entries', entry('e1', 'expense', 1650));
+    add('ledger_entries', entry('e2', 'expense', 1000, null, {
+        account_id: 'usd', currency: 'USD', fx_rate_micros: 7200000, base_cents: 7200
+    }));
+    add('ledger_entries', entry('t1', 'transfer', 5000, 'b'));
+    add('ledger_entries', entry('p1', 'repayment', 2000, 'b'));
+    add('ledger_entries', entry('v1', 'expense', 999));
+    add('ledger_entries', entry('v1', 'expense', 999, null, {voided: true, voided_kind: 'ledger.entry'}));
+    add('ledger_entries', entry('i1', 'income', 50000, null, {business_date: '2026-12-27'}));
+    for (const e of events) projectEvent(db, e);
+    assert.equal(db.prepare('SELECT expense_cents FROM ledger_daily WHERE business_date=?').get(day).expense_cents, 8850);
+    assert.equal(db.prepare("SELECT expense_cents FROM ledger_daily WHERE business_date='2026-12-27'").get().expense_cents, 0);
+    assert.equal(db.prepare("SELECT * FROM ledger_daily WHERE business_date='2026-12-26'").get(), undefined);
+    db.close();
+});
+
+test('partial projection deadlock protection keeps healthy accounts usable and isolates bad remote rows', () => {
+    const engine = read('src/app/Ledger/LedgerEngine.swift');
+    function checkResilience(engineSrc, storeSrc) {
+        const validateBlock = engineSrc.match(/static func validate\(_ e: LedgerEntry[\s\S]*?\n    \}/)?.[0] ?? '';
+        const balancesBlock = engineSrc.match(/static func balances\(_ book: LedgerSnapshot[\s\S]*?\n    \}/)?.[0] ?? '';
+        const projBlock = engineSrc.match(/static func projection\(_ book: LedgerSnapshot[\s\S]*?\n    \}/)?.[0] ?? '';
+        assert(validateBlock.includes('lookup[e.accountId] != nil'));
+        assert(validateBlock.includes('e.targetAccountId.map({ lookup[$0] != nil }) ?? true'));
+        assert(!balancesBlock.includes('try validate(e, accounts:'));
+        assert(balancesBlock.includes('try legs(e, accounts: accounts)'));
+        assert(projBlock.includes('guard let current = values[r.accountId] else { continue }'));
+        assert(storeSrc.includes('refreshLedger(db, entity: entity, strict: false)'));
+        assert(storeSrc.includes('private static func refreshLedger(_ db: Database, entity: String, strict: Bool = true)'));
+    }
+    checkResilience(engine, store);
+    assert.throws(() => checkResilience(engine.replace('lookup[e.accountId] != nil', 'true'), store));
+    assert.throws(() => checkResilience(engine.replace('try legs(e, accounts: accounts)', 'try validate(e, accounts: book.accounts)'), store));
+    assert.throws(() => checkResilience(engine.replace('guard let current = values[r.accountId] else { continue }', ''), store));
+    assert.throws(() => checkResilience(engine, store.replaceAll('strict: false', 'strict: true')));
+
+    // SQLite runtime simulation: orphan entry on page 1 + corrupt remote row caught without rolling back healthy page;
+    // then page 2 brings the missing account and its balance converges immediately.
+    const db = migrated();
+    const {add, events} = stream();
+    add('accounts', account('a', 10000));
+    add('ledger_entries', entry('orphan_repay', 'repayment', 1500, 'card'));
+    add('ledger_entries', entry('healthy_exp', 'expense', 500));
+    const page2 = stream();
+    const cardAcc = account('card', -4500);
+
+    db.exec('BEGIN');
+    for (const e of events) projectEvent(db, e);
+    let caughtBadRemote = false;
+    try {
+        db.prepare('INSERT INTO ledger_entries(id,event_id,body) VALUES (?,?,?)')
+            .run('bad_remote', events[1].event_id, JSON.stringify(entry('bad_remote', 'expense', -10)));
+    } catch {
+        caughtBadRemote = true;
+    }
+    assert.equal(caughtBadRemote, true);
+    db.exec('COMMIT');
+
+    const balances = () => db.prepare(`SELECT a.id, initial_cents + coalesce(sum(delta_cents), 0) balance
+        FROM accounts a LEFT JOIN ledger_flows f ON f.account_id = a.id GROUP BY a.id ORDER BY a.id`)
+        .all().map(r => [r.id, r.balance]);
+    assert.deepEqual(balances(), [['a', 8000]]);
+
+    // Page 2 delivers the previously absent 'card' account; existing orphan_repay leg immediately applies.
+    projectEvent(db, {
+        event_id: 'm99', origin_id: 'phone', origin_seq: 4, entity_id: 'account:card',
+        parents: [], kind: 'ledger.account', occurred_at: day + 'T00:00:00Z', timezone: 'UTC', payload: cardAcc
+    });
+    assert.deepEqual(balances(), [['a', 8000], ['card', -3000]]);
+    db.close();
+});
+
+test('posted recurring entry stays editable/voidable after rule account moves while new links remain strict', () => {
+    const wire = read('src/app/Ledger/LedgerWire.swift');
+    function checkRecurringPostEdit(source) {
+        assert(source.includes('let posted = old?.recurringRuleId == id && old?.type == e.type'));
+        assert(source.includes('guard posted || book.rules.contains(where:'));
+        assert(source.includes('!$0.voided && $0.recurringRuleId == id && $0.businessDate == e.businessDate'));
+    }
+    checkRecurringPostEdit(wire);
+    assert.throws(() => checkRecurringPostEdit(wire.replace('posted || ', '')));
+    assert.throws(() => checkRecurringPostEdit(wire.replace('&& old?.type == e.type', '')));
+    assert.throws(() => checkRecurringPostEdit(wire.replace('!$0.voided && $0.recurringRuleId == id && $0.businessDate == e.businessDate', 'false')));
+});
+
+test('apple-check.sh locks macOS 15 target for Int128, keeps LF line endings and scans src/app recursively', () => {
+    const raw = readFileSync(new URL('../scripts/apple-check.sh', import.meta.url), 'utf8');
+    function checkScript(script) {
+        assert(!script.includes('\r\n'), 'apple-check.sh must use LF line endings');
+        assert(script.includes('-target "$(uname -m)-apple-macos15.0"'));
+        assert(script.includes("find src/app -type f -name '*.swift' -print0"));
+        assert(script.includes('src/app/Domain/*|src/app/Ledger/*'));
+        assert(script.includes('xcrun --sdk iphoneos metal -mios-version-min=18.0 -c src/app/Stock.metal'));
+    }
+    checkScript(raw);
+    assert.throws(() => checkScript(raw.replace('-target "$(uname -m)-apple-macos15.0"', '')));
+    assert.throws(() => checkScript(raw.replaceAll('\n', '\r\n')));
+    assert.throws(() => checkScript(raw.replace("find src/app -type f -name '*.swift' -print0", 'src/app/*.swift')));
+});
+
+test('M4 skyPool Metal shader preserves legacy kernels, covers all 9 weather modes and guards MSL syntax', () => {
+    const metal = read('src/app/Stock.metal');
+    function checkSkyPool(source) {
+        balanced(source);
+        assert(!source.includes('/*'), 'block comments break check-p1 balanced() scanner');
+        const stripped = source.replace(/\/\/[^\n]*/g, '');
+        assert(!/\b(double|vec2|vec3|vec4|mat2)\b|\bmod\s*\(/.test(stripped), 'GLSL/double tokens are invalid in MSL');
+        assert(source.includes('[[ stitchable ]] half4 stock(float2 p, half4 ink)'));
+        assert(source.includes('[[ stitchable ]] half4 pool(float2 p, SwiftUI::Layer layer, float2 touch, float t)'));
+        assert(source.includes('[[ stitchable ]] half4 skyPool(float2 p, SwiftUI::Layer layer, float2 size, float2 touch, float rippleT, float time, float weatherCode, float darkMode)'));
+        assert(source.includes('if (!rippleActive && !weatherActive)'));
+        assert(source.includes('return layer.sample(p);'));
+        for (let m = 0; m <= 7; m++) {
+            assert(source.includes(`mode == ${m}`), `missing weather branch mode == ${m}`);
+        }
+        assert(source.includes('// 8: snow'));
+        assert(source.includes('half3(base.a)'));
+        assert(source.includes('if (dispLen > 3.8)'));
+    }
+    checkSkyPool(metal);
+    assert.throws(() => checkSkyPool(metal.replace('skyPool(', 'skyRenamed(')));
+    assert.throws(() => checkSkyPool(metal.replace('[[ stitchable ]] half4 pool(', 'half4 pool(')));
+    assert.throws(() => checkSkyPool(metal.replace('if (!rippleActive && !weatherActive)', 'if (false)')));
+    assert.throws(() => checkSkyPool(metal.replace('mode == 7', 'mode == 99')));
+    assert.throws(() => checkSkyPool(metal + '\nfloat bad(double x) { return vec2(x).x; }\n'));
+});

@@ -5,6 +5,7 @@ import Foundation
 enum JournalChecks {
     static func main() throws {
         try ledger()
+        try hardening()
         if CommandLine.arguments.contains("--ledger-events") { return }
         let key = "2026-12-27"
         func event(_ id: String, _ kind: String, _ values: [String: JSONValue],
@@ -56,7 +57,7 @@ enum JournalChecks {
         precondition(scan("退款 ¥12.00", .expense).needsReview)
         precondition(scan("¥10 ¥12", .expense).needsReview)
         precondition(scan("没有金额", .expense).needsReview)
-        print("Journal, day and OCR classification checks passed")
+        print("Journal, day, OCR, widget spend, partial projection and recurring history checks passed")
     }
 }
 
@@ -204,5 +205,117 @@ extension JournalChecks {
         if CommandLine.arguments.contains("--ledger-events") {
             print(String(decoding: try JSONEncoder().encode(events), as: UTF8.self))
         }
+    }
+}
+
+
+extension JournalChecks {
+    // Widget spend, partial projections during sync, and posted recurring history.
+    static func hardening() throws {
+        func reject<T>(_ body: () throws -> T) {
+            do { _ = try body(); preconditionFailure("Invalid hardening input accepted") }
+            catch {}
+        }
+        let sample = LedgerFixtures.sample
+
+        // 1. Widget spend = legacy P0 facts + live v3 expenses in CNY; nil only when both are silent.
+        let ledgerOnly = try LedgerEngine.daySpend(legacy: nil, entries: sample.entries, day: "2026-12-28")
+        let combined = try LedgerEngine.daySpend(legacy: 350, entries: sample.entries, day: "2026-12-28")
+        let incomeOnly = try LedgerEngine.daySpend(legacy: nil, entries: sample.entries, day: "2026-12-25")
+        let legacyOnly = try LedgerEngine.daySpend(legacy: 350, entries: sample.entries, day: "2026-12-25")
+        let silent = try LedgerEngine.daySpend(legacy: nil, entries: sample.entries, day: "2026-12-26")
+        precondition(ledgerOnly == 1650 && combined == 2000 && legacyOnly == 350)
+        precondition(incomeOnly == nil && silent == nil)
+        var spendBook = sample.entries
+        spendBook[0].voided = true
+        let voidedSpend = try LedgerEngine.daySpend(legacy: nil, entries: spendBook, day: "2026-12-28")
+        precondition(voidedSpend == nil)
+        var abroad = LedgerEntry(id: "abroad", type: .expense, amountCents: 1000, currency: .USD, baseCents: 0,
+                                 accountId: "usd", businessDate: "2026-12-28")
+        abroad = try LedgerEngine.priced(abroad, in: sample)
+        let mixed = try LedgerEngine.daySpend(legacy: 0, entries: sample.entries + [abroad], day: "2026-12-28")
+        precondition(abroad.baseCents == 7200 && mixed == 8850)
+        reject { try LedgerEngine.daySpend(legacy: Int.max, entries: sample.entries, day: "2026-12-28") }
+        var forgedSpend = sample.entries
+        forgedSpend[0].baseCents += 1
+        reject { try LedgerEngine.daySpend(legacy: nil, entries: forgedSpend, day: "2026-12-28") }
+
+        // 2. An account absent from the projection (conflict, later page) never blanks or blocks the rest.
+        let full = try LedgerEngine.balances(sample)
+        var split = sample
+        split.accounts.removeAll { $0.id == "card" }
+        let healthy = try LedgerEngine.balances(split)
+        precondition(healthy == full.filter { $0.key != "card" })
+        precondition(LedgerEngine.orphans(split) == ["repay"] && LedgerEngine.orphans(sample).isEmpty)
+        var coffee = sample.entries[0]
+        coffee.id = "coffee"
+        try LedgerChange.entry(coffee).validate(in: split)
+        try LedgerChange.account(split.accounts[0]).validate(in: split)
+        var orphanWrite = coffee
+        orphanWrite.accountId = "card"
+        reject { try LedgerChange.entry(orphanWrite).validate(in: split) }
+        var corrupt = split
+        corrupt.entries[3].targetCents = 1
+        reject { try LedgerEngine.balances(corrupt) }
+        corrupt = split
+        corrupt.entries[0].baseCents += 1
+        reject { try LedgerEngine.balances(corrupt) }
+        reject { try LedgerChange.entry(coffee).validate(in: corrupt) }
+        corrupt = split
+        corrupt.entries[0].currency = .USD
+        reject { try LedgerEngine.balances(corrupt) }
+        let partial = try LedgerEngine.projection(split, from: "2026-12-28", days: 30)
+        precondition(partial[2].balances == healthy && partial[3].balances["bank"] == 825000)
+        precondition(partial.allSatisfy { $0.balances["card"] == nil })
+        var noBank = sample
+        noBank.accounts.removeAll { $0.id == "bank" }
+        let survivors = try LedgerEngine.balances(noBank)
+        precondition(survivors == full.filter { $0.key != "bank" })
+        precondition(LedgerEngine.orphans(noBank) == ["move", "pay", "repay"])
+        let owed = try LedgerEngine.remainingExpenses(noBank, from: "2026-12-28")
+        precondition(owed.map(\.id) == ["rent:2026-12-31"])
+        let curve = try LedgerEngine.projection(noBank, from: "2026-12-28", days: 90)
+        precondition(curve.count == 90 && curve.allSatisfy { $0.balances == survivors })
+        var drifted = sample
+        drifted.rules[0].currency = .USD
+        reject { try LedgerEngine.due(drifted, from: "2026-12-28", through: "2027-01-31") }
+        var duplicated = split
+        duplicated.accounts.append(split.accounts[0])
+        reject { try LedgerEngine.balances(duplicated) }
+
+        // 3. A posted occurrence stays editable after its rule moves to another account.
+        var history = sample
+        let posted = LedgerEntry(id: "rent-dec", type: .expense, amountCents: 180000, baseCents: 180000,
+                                 accountId: "bank", businessDate: "2026-12-31", recurringRuleId: "rent",
+                                 source: "recurring")
+        try LedgerChange.entry(posted).validate(in: history)
+        history.entries.append(posted)
+        history.rules[0].accountId = "wx"
+        var edited = posted
+        edited.note = "edited after the rule moved"
+        try LedgerChange.entry(edited).validate(in: history)
+        var flipped = posted
+        flipped.type = .income
+        reject { try LedgerChange.entry(flipped).validate(in: history) }
+        var turnedTransfer = posted
+        turnedTransfer.type = .transfer
+        turnedTransfer.targetAccountId = "wx"
+        reject { try LedgerChange.entry(turnedTransfer).validate(in: history) }
+        var cancelledRent = posted
+        cancelledRent.voided = true
+        try LedgerChange.entry(cancelledRent).validate(in: history)
+        var next = posted
+        next.id = "rent-jan"
+        next.businessDate = "2027-01-31"
+        reject { try LedgerChange.entry(next).validate(in: history) }
+        next.accountId = "wx"
+        try LedgerChange.entry(next).validate(in: history)
+        var relinked = sample.entries[1]
+        relinked.recurringRuleId = "rent"
+        reject { try LedgerChange.entry(relinked).validate(in: history) }
+        history.entries.append(next)
+        var clash = next
+        clash.businessDate = "2026-12-31"
+        reject { try LedgerChange.entry(clash).validate(in: history) }
     }
 }

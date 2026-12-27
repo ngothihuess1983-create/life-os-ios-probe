@@ -36,27 +36,55 @@ enum LedgerEngine {
         return e
     }
 
+    // Strict: the entry being written must reach every account it names.
     static func validate(_ e: LedgerEntry, accounts: [LedgerAccount]) throws {
+        let lookup = firstById(accounts)
+        guard lookup[e.accountId] != nil, e.targetAccountId.map({ lookup[$0] != nil }) ?? true
+        else { throw LedgerError.invalid }
+        _ = try legs(e, accounts: lookup)
+    }
+
+    private static func firstById(_ accounts: [LedgerAccount]) -> [String: LedgerAccount] {
+        var map = [String: LedgerAccount]()
+        for a in accounts where map[a.id] == nil { map[a.id] = a }
+        return map
+    }
+
+    // Balance legs of one entry that land on projected accounts. Account-independent invariants
+    // always hold and a present account is checked in full, so a corrupt leg on an existing account
+    // still fails. An absent account (later sync page, unresolved conflict) only drops its own leg.
+    private static func legs(_ e: LedgerEntry, accounts: [String: LedgerAccount]) throws -> [(id: String, cents: Int64)] {
         guard e.amountCents > 0, !e.source.isEmpty,
-              accounts.contains(where: { $0.id == e.accountId && $0.currency == e.currency }),
               e.currency != .CNY || e.fxRateMicros == scale,
               try convert(e.amountCents, from: e.fxRateMicros) == e.baseCents
         else { throw LedgerError.invalid }
         _ = try date(e.businessDate)
         let twoLegs = e.type == .transfer || e.type == .repayment
-        guard twoLegs == (e.targetAccountId != nil) else { throw LedgerError.invalid }
-        if let id = e.targetAccountId {
-            guard id != e.accountId, let target = accounts.first(where: { $0.id == id })
+        guard twoLegs == (e.targetAccountId != nil), e.targetAccountId != e.accountId,
+              (e.targetCents == nil) == (e.targetRateMicros == nil),
+              e.targetAccountId != nil || e.targetCents == nil
+        else { throw LedgerError.invalid }
+        var result = [(id: String, cents: Int64)]()
+        if let source = accounts[e.accountId] {
+            guard source.currency == e.currency else { throw LedgerError.invalid }
+            result.append((id: e.accountId, cents: e.type == .income ? e.amountCents : -e.amountCents))
+        }
+        guard let id = e.targetAccountId else { return result }
+        if let rate = e.targetRateMicros, let cents = e.targetCents {
+            guard cents > 0, try convert(e.amountCents, from: e.fxRateMicros, to: rate) == cents
             else { throw LedgerError.invalid }
+        }
+        if let target = accounts[id] {
             if target.currency != e.currency {
-                guard let rate = e.targetRateMicros, let cents = e.targetCents, cents > 0,
-                      target.currency != .CNY || rate == scale,
-                      try convert(e.amountCents, from: e.fxRateMicros, to: rate) == cents
-                else { throw LedgerError.invalid }
-                return
+                guard let rate = e.targetRateMicros, let cents = e.targetCents,
+                      target.currency != .CNY || rate == scale else { throw LedgerError.invalid }
+                result.append((id: id, cents: cents))
+            } else {
+                guard e.targetCents == nil else { throw LedgerError.invalid }
+                result.append((id: id, cents: e.amountCents))
             }
         }
-        guard e.targetCents == nil, e.targetRateMicros == nil else { throw LedgerError.invalid }
+        return result
     }
 
     private static func add(_ a: Int64, _ b: Int64) throws -> Int64 {
@@ -65,20 +93,29 @@ enum LedgerEngine {
         return sum
     }
 
+    // One balance per projected account. Never blanks healthy accounts because another one is
+    // missing from the projection; see `orphans` for the entries that lost a leg.
     static func balances(_ book: LedgerSnapshot) throws -> [String: Int64] {
+        var accounts = [String: LedgerAccount]()
         var result = [String: Int64]()
         for a in book.accounts {
-            guard result[a.id] == nil else { throw LedgerError.invalid }
+            guard accounts.updateValue(a, forKey: a.id) == nil else { throw LedgerError.invalid }
             result[a.id] = a.initialCents
         }
         for e in book.entries where !e.voided {
-            try validate(e, accounts: book.accounts)
-            result[e.accountId] = try add(result[e.accountId, default: 0], e.type == .income ? e.amountCents : -e.amountCents)
-            if let id = e.targetAccountId {
-                result[id] = try add(result[id, default: 0], e.targetCents ?? e.amountCents)
+            for leg in try legs(e, accounts: accounts) {
+                result[leg.id] = try add(result[leg.id, default: 0], leg.cents)
             }
         }
         return result
+    }
+
+    // Live entries naming an account that is not projected right now, sorted by ID.
+    static func orphans(_ book: LedgerSnapshot) -> [String] {
+        let present = Set(book.accounts.map(\.id))
+        return book.entries.filter { e in
+            !e.voided && (!present.contains(e.accountId) || e.targetAccountId.map { !present.contains($0) } ?? false)
+        }.map(\.id).sorted()
     }
 
     static func spending(_ entries: [LedgerEntry]) -> [LedgerEntry] {
@@ -96,6 +133,17 @@ enum LedgerEngine {
             result.count += 1
         }
         return result.count == 0 ? nil : result
+    }
+
+    // Widget spend for one business day: legacy P0 `expense` facts plus live v3 expenses in CNY.
+    // nil only when neither source recorded spending that day. Income-only days stay unknown.
+    static func daySpend(legacy: Int?, entries: [LedgerEntry], day: String) throws -> Int? {
+        guard let ledger = try totals(spending(entries).filter { $0.businessDate == day }) else { return legacy }
+        guard let cents = Int(exactly: ledger.expenseCents) else { throw LedgerError.overflow }
+        guard let legacy else { return cents }
+        let (sum, overflow) = legacy.addingReportingOverflow(cents)
+        if overflow { throw LedgerError.overflow }
+        return sum
     }
 
     private static var calendar: Calendar { Day.calendar(.gmt) }
@@ -170,11 +218,14 @@ enum LedgerEngine {
         let posted = Set(book.entries.compactMap { e in
             e.voided ? nil : e.recurringRuleId.map { $0 + ":" + e.businessDate }
         })
+        let accounts = firstById(book.accounts)
         var list = [LedgerDue]()
         for var rule in book.rules where !rule.paused {
             try validate(rule)
-            guard book.accounts.contains(where: { $0.id == rule.accountId && $0.currency == rule.currency })
-            else { throw LedgerError.invalid }
+            // The bill is still owed while its account is absent; projection skips that leg.
+            if let account = accounts[rule.accountId], account.currency != rule.currency {
+                throw LedgerError.invalid
+            }
             try advance(&rule, until: lower)
             while rule.nextDueDate <= end {
                 let item = LedgerDue(date: rule.nextDueDate, rule: rule)
@@ -208,7 +259,8 @@ enum LedgerEngine {
             let key = Day.key(d, zone: .gmt)
             for item in grouped[key] ?? [] {
                 let r = item.rule
-                values[r.accountId] = try add(values[r.accountId, default: 0], r.direction == .income ? r.amountCents : -r.amountCents)
+                guard let current = values[r.accountId] else { continue }
+                values[r.accountId] = try add(current, r.direction == .income ? r.amountCents : -r.amountCents)
             }
             return BalanceStep(date: key, balances: values)
         }

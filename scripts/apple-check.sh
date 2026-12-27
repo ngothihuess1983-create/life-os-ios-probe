@@ -18,11 +18,24 @@ while IFS= read -r -d '' file; do
     src/app/Domain/*|src/app/Ledger/*) core+=("$file") ;;
   esac
 done < <(find src/app -type f -name '*.swift' -print0)
-parse LIFEOS_BASE_TARGET "${app[@]}" src/shared/*.swift
-parse LIFEOS_FULL_TARGET "${app[@]}" src/shared/*.swift
-parse LIFEOS_WIDGET_TARGET src/widget/*.swift src/shared/*.swift
+shared=()
+while IFS= read -r -d '' file; do
+  shared+=("$file")
+done < <(find src/shared -type f -name '*.swift' -print0)
+widget=()
+while IFS= read -r -d '' file; do
+  widget+=("$file")
+done < <(find src/widget -type f -name '*.swift' -print0)
+if (( ${#app[@]} == 0 || ${#core[@]} == 0 || ${#shared[@]} == 0 || ${#widget[@]} == 0 )); then
+  echo "apple-check: missing Swift sources under src/" >&2
+  exit 1
+fi
+parse LIFEOS_BASE_TARGET "${app[@]}" "${shared[@]}"
+parse LIFEOS_FULL_TARGET "${app[@]}" "${shared[@]}"
+parse LIFEOS_WIDGET_TARGET "${widget[@]}" "${shared[@]}"
 xcrun --sdk iphoneos metal -mios-version-min=18.0 -c src/app/Stock.metal -o build/preflight/Stock.air
 xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library \
+  -target "$(uname -m)-apple-macos15.0" \
   src/shared/Day.swift src/shared/SyncModels.swift src/app/Journal.swift src/app/ReceiptParser.swift "${core[@]}" scripts/JournalChecks.swift \
   -o build/preflight/journal-checks
 build/preflight/journal-checks
