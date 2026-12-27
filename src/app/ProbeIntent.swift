@@ -2,9 +2,9 @@ import AppIntents
 import Foundation
 
 public struct LogSmokeProbeIntent: AppIntent {
-    public static var title: LocalizedStringResource = "记录抽烟 +1"
-    public static var description = IntentDescription("1 秒离线写入本地 Life OS 数据库（适用于操作按钮与锁屏快捷指令）。")
-    public static var openAppWhenRun: Bool = false
+    public static let title: LocalizedStringResource = "记录抽烟 +1"
+    public static let description = IntentDescription("1 秒离线写入本地 Life OS 数据库（适用于操作按钮与锁屏快捷指令）。")
+    public static let openAppWhenRun: Bool = false
 
     @Parameter(title: "支数", default: 1)
     public var count: Int
@@ -31,9 +31,9 @@ public struct LogSmokeProbeIntent: AppIntent {
 /// Fallback shortcut action if free AltStore re-signing strips HealthKit entitlement:
 /// Apple's built-in Shortcuts reads Health sleep samples and passes minutes here.
 public struct LogSleepFromShortcutIntent: AppIntent {
-    public static var title: LocalizedStringResource = "导入睡眠时长（快捷指令降级入口）"
-    public static var description = IntentDescription("接收系统快捷指令查到的睡眠分钟数并写入本地 Life OS 数据库。")
-    public static var openAppWhenRun: Bool = false
+    public static let title: LocalizedStringResource = "导入睡眠时长（快捷指令降级入口）"
+    public static let description = IntentDescription("接收系统快捷指令查到的睡眠分钟数并写入本地 Life OS 数据库。")
+    public static let openAppWhenRun: Bool = false
 
     @Parameter(title: "睡眠分钟数")
     public var minutes: Int
