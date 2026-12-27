@@ -58,46 +58,86 @@ struct StatusHome: View {
 struct LedgerHome: View {
     @EnvironmentObject private var model: LifeModel
     @State private var date = Date()
-    @Environment(\.accessibilityReduceMotion) private var reduce
-    @State private var fanned = false
+    @State private var focus: OverviewFocus = .dayExpense
+    @State private var showRecurring = false
+
+    private var activeAccountCount: Int {
+        model.ledger.accounts.filter { !$0.archived }.count
+    }
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 30) {
+            VStack(spacing: 20) {
                 DateRuler(date: $date)
-                NavigationLink {
-                    Detail(fact: .expense, date: date)
-                } label: {
-                    ZStack {
-                        TicketStock(tint: Ink.blue)
-                            .rotationEffect(.degrees(fanned ? -12 : 0), anchor: .bottom)
-                            .offset(x: fanned ? -20 : 0, y: 7)
-                        TicketStock(tint: Ink.leaf)
-                            .rotationEffect(.degrees(fanned ? 12 : 0), anchor: .bottom)
-                            .offset(x: fanned ? 20 : 0, y: 7)
-                        TicketFace(title: "当日支出", icon: "yensign",
-                                   value: Fact.expense.display(model.journal.value(.expense, day: Day.key(date))),
-                                   foot: "查看账单", tint: Ink.peach)
-                            .overlay(alignment: .topTrailing) {
-                                Text("支出").font(.caption2.bold()).tracking(1)
-                                    .padding(5).overlay(RoundedRectangle(cornerRadius: 4).stroke(lineWidth: 1.3))
-                                    .foregroundStyle(Ink.seal).rotationEffect(.degrees(11)).padding(17)
-                                    .accessibilityHidden(true)
-                            }
+
+                OverviewTicketFan(date: date, snapshot: model.ledger, focus: $focus)
+
+                HStack(spacing: 12) {
+                    Button {
+                        model.ledgerEditor = LedgerEntryRoute(entry: nil, defaultAccountId: nil, defaultDate: date)
+                    } label: {
+                        Label("记一笔", systemImage: "plus")
+                            .font(.subheadline.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 46)
                     }
-                    .frame(height: 256).padding(.horizontal, 46).padding(.vertical, 28)
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+
+                    ScreenshotButton(fact: .expense, date: date)
                 }
-                .buttonStyle(.plain)
-                .onAppear { withAnimation(reduce ? nil : .spring(duration: 0.48, bounce: 0.18)) { fanned = true } }
-                Button { model.editor = EditorRoute(fact: .expense, date: date) } label: {
-                    Label("记一笔", systemImage: "plus").padding(.horizontal, 18)
-                }.buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.large)
-                ScreenshotButton(fact: .expense, date: date)
+
+                OverviewDrawerView(
+                    date: date,
+                    snapshot: model.ledger,
+                    onEditEntry: { entry in
+                        model.ledgerEditor = LedgerEntryRoute(
+                            entry: entry,
+                            defaultAccountId: entry.accountId,
+                            defaultDate: Day.date(entry.businessDate) ?? date
+                        )
+                    },
+                    onAddEntry: {
+                        model.ledgerEditor = LedgerEntryRoute(entry: nil, defaultAccountId: nil, defaultDate: date)
+                    },
+                    onOpenRecurring: { showRecurring = true },
+                    onSettleDue: { due in model.settleRecurring(due) },
+                    onTogglePause: { rule in
+                        model.setRecurringPaused(!rule.paused, ruleId: rule.id, on: model.today)
+                    }
+                )
             }
-            .frame(maxWidth: 460).padding(.horizontal, 20).padding(.vertical, 16)
+            .frame(maxWidth: 480)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
             .frame(maxWidth: .infinity)
         }
-        .background(Desk()).navigationTitle("记账")
+        .background(Desk())
+        .navigationTitle("记账")
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                NavigationLink {
+                    WalletStackView()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "wallet.bifold")
+                        Text(activeAccountCount > 0 ? "钱包 · \(activeAccountCount)" : "钱包")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showRecurring = true
+                } label: {
+                    Image(systemName: "calendar.badge.clock")
+                        .accessibilityLabel("周期账单")
+                }
+            }
+        }
+        .sheet(isPresented: $showRecurring) {
+            RecurringManagerSheet()
+        }
         .onChange(of: model.today) { old, _ in if Day.key(date) == old { date = Date() } }
     }
 }

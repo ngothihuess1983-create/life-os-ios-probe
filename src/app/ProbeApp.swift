@@ -25,7 +25,9 @@ final class LifeModel: ObservableObject {
     let hub = HubClient()
     let db = ProbeStore.shared
     @Published var journal = Journal()
+    @Published var ledger = LedgerSnapshot()
     @Published var editor: EditorRoute?
+    @Published var ledgerEditor: LedgerEntryRoute?
     @Published var notice: String?
     @Published var healthStatus = "尚未读取"
     @Published var widgetStatus = ""
@@ -67,17 +69,22 @@ final class LifeModel: ObservableObject {
         reloadTask?.cancel()
         reloadTask = Task { [weak self, db] in
             do {
-                let result: (Journal, String) = try await Task.detached(priority: .userInitiated) {
+                let result: (Journal, LedgerSnapshot, String) = try await Task.detached(priority: .userInitiated) {
+                    let book: Journal
+                    let status: String
                     #if LIFEOS_FULL_TARGET && canImport(WidgetKit)
-                    do { return (try db.publishWidgetSnapshot(), "快照已更新") }
-                    catch { return (try db.journal(), error.localizedDescription) }
+                    do { book = try db.publishWidgetSnapshot(); status = "快照已更新" }
+                    catch { book = try db.journal(); status = error.localizedDescription }
                     #else
-                    return (try db.journal(), "")
+                    book = try db.journal(); status = ""
                     #endif
+                    let snap = try db.ledgerSnapshot()
+                    return (book, snap, status)
                 }.value
                 guard let self, !Task.isCancelled else { return }
                 self.journal = result.0
-                self.widgetStatus = result.1
+                self.ledger = result.1
+                self.widgetStatus = result.2
                 if self.syncPending {
                     self.syncPending = false
                     await self.hub.syncNow()
@@ -91,6 +98,86 @@ final class LifeModel: ObservableObject {
     func apply(_ action: () throws -> Void) {
         do { try action(); reload(sync: true) }
         catch { notice = error.localizedDescription; reload() }
+    }
+
+    func saveAccount(_ account: LedgerAccount, isNew: Bool) {
+        let change = LedgerChange.account(account)
+        let version = isNew ? nil : ledger.versions[change.entityId]
+        apply { _ = try db.save(change, replacing: version) }
+    }
+
+    func saveLedgerEntry(_ entry: LedgerEntry, isNew: Bool) {
+        let change = LedgerChange.entry(entry)
+        let version = isNew ? nil : ledger.versions[change.entityId]
+        apply { _ = try db.save(change, replacing: version) }
+    }
+
+    func voidLedgerEntry(_ id: String) {
+        let snap = ledger
+        apply { _ = try db.voidEntry(id, in: snap) }
+    }
+
+    func saveRecurringRule(_ rule: RecurringRule, isNew: Bool) {
+        let change = LedgerChange.recurring(rule)
+        let version = isNew ? nil : ledger.versions[change.entityId]
+        apply { _ = try db.save(change, replacing: version) }
+    }
+
+    func saveFXRates(_ rates: [FXRate]) {
+        guard !rates.isEmpty else { return }
+        let versions = ledger.versions
+        apply {
+            for rate in rates {
+                let change = LedgerChange.rate(rate)
+                _ = try db.save(change, replacing: versions[change.entityId])
+            }
+        }
+    }
+
+    func setRecurringPaused(_ paused: Bool, ruleId: String, on day: String) {
+        let snap = ledger
+        apply { _ = try db.setPaused(paused, ruleId: ruleId, on: day, in: snap) }
+    }
+
+    func settleRecurring(_ due: LedgerDue) {
+        let snap = ledger
+        apply {
+            let rule = due.rule
+            let draft = LedgerEntry(
+                id: "ent-\(UUID().uuidString.lowercased())",
+                type: rule.direction == .income ? .income : .expense,
+                amountCents: rule.amountCents,
+                currency: rule.currency,
+                fxRateMicros: LedgerEngine.scale,
+                baseCents: rule.amountCents,
+                accountId: rule.accountId,
+                category: rule.category,
+                merchant: rule.merchant.isEmpty ? rule.title : rule.merchant,
+                brandKey: rule.brandKey,
+                note: "周期账单入账",
+                businessDate: due.date,
+                recurringRuleId: rule.id,
+                source: "recurring",
+                voided: false
+            )
+            let priced = try LedgerEngine.priced(draft, in: snap)
+            _ = try db.save(.entry(priced), replacing: nil)
+        }
+    }
+
+    func seedDefaultAccounts() {
+        guard ledger.accounts.isEmpty else { return }
+        let defaults: [LedgerAccount] = [
+            LedgerAccount(id: "acc-wechat", name: "微信钱包", kind: .ewallet, currency: .CNY, initialCents: 0, iconKey: "wechat", colorHex: "#2B7A4B", filmPeeled: false, archived: false, sortOrder: 0),
+            LedgerAccount(id: "acc-alipay", name: "支付宝", kind: .ewallet, currency: .CNY, initialCents: 0, iconKey: "alipay", colorHex: "#1E66C8", filmPeeled: false, archived: false, sortOrder: 1),
+            LedgerAccount(id: "acc-debit", name: "工资储蓄卡", kind: .debit, currency: .CNY, initialCents: 0, iconKey: "cmb", colorHex: "#B5382A", filmPeeled: false, archived: false, sortOrder: 2),
+            LedgerAccount(id: "acc-credit", name: "日常信用卡", kind: .credit, currency: .CNY, initialCents: 0, iconKey: "bocom", colorHex: "#223D73", filmPeeled: false, archived: false, sortOrder: 3)
+        ]
+        apply {
+            for acc in defaults {
+                _ = try db.save(.account(acc), replacing: nil)
+            }
+        }
     }
 
     @discardableResult
@@ -125,6 +212,9 @@ private struct Root: View {
         .fontDesign(.rounded)
         .sheet(item: $model.editor) { route in
             Editor(route: route).overlay { curtain }
+        }
+        .sheet(item: $model.ledgerEditor) { route in
+            LedgerEntryEditor(route: route).overlay { curtain }
         }
         .overlay { curtain }
         .onChange(of: phase, initial: true) { _, value in model.activate(value == .active) }
