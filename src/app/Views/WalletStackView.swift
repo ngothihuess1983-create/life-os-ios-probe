@@ -670,6 +670,7 @@ struct AccountEditorSheet: View {
     @EnvironmentObject private var model: LifeModel
     @Environment(\.dismiss) private var dismiss
 
+    @State private var draftAccountId: String
     @State private var name: String
     @State private var kind: AccountKind
     @State private var currency: CurrencyCode
@@ -685,6 +686,7 @@ struct AccountEditorSheet: View {
     init(route: AccountEditRoute) {
         self.route = route
         let existing = route.account
+        _draftAccountId = State(initialValue: existing?.id ?? "acc-\(UUID().uuidString.lowercased())")
         _name = State(initialValue: existing?.name ?? "")
         _kind = State(initialValue: existing?.kind ?? .ewallet)
         _currency = State(initialValue: existing?.currency ?? .CNY)
@@ -707,7 +709,7 @@ struct AccountEditorSheet: View {
         }
         let existing = route.account
         let account = LedgerAccount(
-            id: existing?.id ?? "acc-\(UUID().uuidString.lowercased())",
+            id: draftAccountId,
             name: cleanName,
             kind: kind,
             currency: existing?.currency ?? currency,
@@ -831,7 +833,7 @@ struct AccountEditorSheet: View {
             }
             .onChange(of: photoItem) { _, selected in
                 guard let selected else { return }
-                let targetId = existing?.id ?? "acc-draft"
+                let targetId = draftAccountId
                 Task {
                     defer { photoItem = nil }
                     if let data = try? await selected.loadTransferable(type: Data.self),

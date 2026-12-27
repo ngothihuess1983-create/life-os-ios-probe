@@ -110,21 +110,24 @@ struct OverviewTicketFan: View {
                     .offset(x: dragX)
                     .rotationEffect(.degrees(Double(dragX) * 0.035), anchor: .bottom)
                     .onTapGesture { shiftFocus(1) }
-                    .gesture(
-                        DragGesture(minimumDistance: 14)
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 22)
                             .onChanged { value in
-                                if abs(value.translation.width) > abs(value.translation.height) {
+                                if abs(value.translation.width) > abs(value.translation.height) * 1.4 {
                                     dragX = max(-72, min(72, value.translation.width * 0.65))
                                 }
                             }
                             .onEnded { value in
-                                if value.translation.width < -42 {
-                                    shiftFocus(1)
-                                } else if value.translation.width > 42 {
-                                    shiftFocus(-1)
-                                } else {
-                                    withAnimation(reduce ? nil : .spring(duration: 0.3, bounce: 0.2)) { dragX = 0 }
+                                if abs(value.translation.width) > abs(value.translation.height) * 1.2 {
+                                    if value.translation.width < -42 {
+                                        shiftFocus(1)
+                                        return
+                                    } else if value.translation.width > 42 {
+                                        shiftFocus(-1)
+                                        return
+                                    }
                                 }
+                                withAnimation(reduce ? nil : .spring(duration: 0.3, bounce: 0.2)) { dragX = 0 }
                             }
                     )
                 }
@@ -345,6 +348,20 @@ struct OverviewDrawerView: View {
                 .padding(.vertical, 22)
             } else {
                 VStack(alignment: .leading, spacing: 14) {
+                    if selectedDayEntries.isEmpty {
+                        HStack {
+                            Text("\(LedgerFormat.shortDateLabel(dayKey)) 暂无记账 · 以下展示近期票根")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("补记当天") { onAddEntry() }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(PaperPalette.vermilion)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
                     ForEach(groupedEntries) { group in
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {

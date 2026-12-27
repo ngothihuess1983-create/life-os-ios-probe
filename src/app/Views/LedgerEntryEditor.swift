@@ -333,6 +333,11 @@ struct LedgerEntryEditor: View {
                                             .font(.caption2)
                                             .foregroundStyle(PaperPalette.blueInk)
                                             .padding(.horizontal, 4)
+                                    } else if evaluatedCents != nil {
+                                        Text("尚未配置 \(source.currency == .CNY ? target.currency.rawValue : source.currency.rawValue) 汇率，请先在「钱包 → 右上角汇率」设置后再保存")
+                                            .font(.caption2)
+                                            .foregroundStyle(PaperPalette.vermilion)
+                                            .padding(.horizontal, 4)
                                     }
                                 }
 
@@ -487,6 +492,10 @@ struct LedgerEntryEditor: View {
                 }
             }
             .onAppear {
+                if accountId.isEmpty, let first = selectableSources.first { accountId = first.id }
+                if targetAccountId.isEmpty, let second = selectableTargets.first { targetAccountId = second.id }
+            }
+            .onChange(of: model.ledger.accounts) { _, _ in
                 if accountId.isEmpty, let first = selectableSources.first { accountId = first.id }
                 if targetAccountId.isEmpty, let second = selectableTargets.first { targetAccountId = second.id }
             }
@@ -829,6 +838,9 @@ private struct RecurringRuleEditorSheet: View {
                 ToolbarItem(placement: .confirmationAction) { Button("保存") { save() } }
             }
             .onAppear {
+                if accountId.isEmpty, let first = selectableAccounts.first { accountId = first.id }
+            }
+            .onChange(of: model.ledger.accounts) { _, _ in
                 if accountId.isEmpty, let first = selectableAccounts.first { accountId = first.id }
             }
         }
