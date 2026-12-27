@@ -10,7 +10,7 @@ on:
       build_number:
         description: "Build number (integer)"
         required: false
-        default: "9"
+        default: "10"
       source_base_url:
         description: "Direct base URL for AltStore source.json (defaults to GitHub Release download URL)"
         required: false

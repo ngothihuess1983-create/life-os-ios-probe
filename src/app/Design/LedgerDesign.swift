@@ -678,8 +678,9 @@ struct BalanceProjectionChart: View {
     }
 
     var body: some View {
+        let values = series
         VStack(alignment: .leading, spacing: 8) {
-            if let first = series.first, let last = series.last {
+            if let first = values.first, let last = values.last {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("今日期末").font(.caption2).foregroundStyle(.secondary)
@@ -699,16 +700,16 @@ struct BalanceProjectionChart: View {
             }
 
             Canvas { ctx, size in
-                guard series.count >= 2 else { return }
-                let lo = Double(series.min() ?? 0)
-                let hi = Double(series.max() ?? 0)
+                guard values.count >= 2 else { return }
+                let lo = Double(values.min() ?? 0)
+                let hi = Double(values.max() ?? 0)
                 let span = max(100.0, hi - lo)
                 let padY: CGFloat = 10
                 let usableH = max(1, size.height - padY * 2)
-                let stepX = size.width / CGFloat(series.count - 1)
+                let stepX = size.width / CGFloat(values.count - 1)
 
                 func pt(_ idx: Int) -> CGPoint {
-                    let yNorm = CGFloat((Double(series[idx]) - lo) / span)
+                    let yNorm = CGFloat((Double(values[idx]) - lo) / span)
                     return CGPoint(x: CGFloat(idx) * stepX, y: size.height - padY - yNorm * usableH)
                 }
 
@@ -727,7 +728,7 @@ struct BalanceProjectionChart: View {
                 strokePath.move(to: p0)
                 fillPath.move(to: CGPoint(x: p0.x, y: size.height))
                 fillPath.addLine(to: p0)
-                for idx in 1..<series.count {
+                for idx in 1..<values.count {
                     let prev = pt(idx - 1)
                     let cur = pt(idx)
                     let corner = CGPoint(x: cur.x, y: prev.y)
@@ -736,7 +737,7 @@ struct BalanceProjectionChart: View {
                     fillPath.addLine(to: corner)
                     fillPath.addLine(to: cur)
                 }
-                if let last = series.indices.last {
+                if let last = values.indices.last {
                     fillPath.addLine(to: CGPoint(x: pt(last).x, y: size.height))
                 }
                 fillPath.closeSubpath()

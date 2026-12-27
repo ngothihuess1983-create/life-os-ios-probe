@@ -62,7 +62,7 @@ struct OverviewTicketFan: View {
             return (val, "arrow.down.left", Ink.leaf, "收入", foot)
         case .monthNet:
             let val = monthRes.overflowed ? "超出上限" : LedgerFormat.money(monthRes.totals?.netCents, signed: true)
-            let foot = monthRes.overflowed ? "\(monthPrefix) · 汇总溢出" : (monthRes.totals.map { "\(monthPrefix) · 净流入流出" } ?? "\(monthPrefix) · 暂无收支")
+            let foot = monthRes.overflowed ? "\(monthPrefix) · 汇总溢出" : (monthRes.totals != nil ? "\(monthPrefix) · 净流入流出" : "\(monthPrefix) · 暂无收支")
             return (val, "scale.3d", Ink.blue, "结余", foot)
         }
     }

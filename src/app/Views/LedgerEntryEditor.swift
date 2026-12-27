@@ -185,7 +185,13 @@ struct LedgerEntryEditor: View {
                     resolvedTargetRate = LedgerEngine.scale
                 } else if oldTargetCurrency == target.currency {
                     // Preserve locked target FX, or inherit old source FX when converting a same-currency foreign transfer.
-                    resolvedTargetRate = old.targetRateMicros ?? (old.currency == target.currency ? old.fxRateMicros : try LedgerEngine.quote(target.currency, in: model.ledger))
+                    if let locked = old.targetRateMicros {
+                        resolvedTargetRate = locked
+                    } else if old.currency == target.currency {
+                        resolvedTargetRate = old.fxRateMicros
+                    } else {
+                        resolvedTargetRate = try LedgerEngine.quote(target.currency, in: model.ledger)
+                    }
                 } else {
                     resolvedTargetRate = try LedgerEngine.quote(target.currency, in: model.ledger)
                 }
