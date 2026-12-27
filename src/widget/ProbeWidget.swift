@@ -55,7 +55,7 @@ struct ProbeWidgetView: View {
 
             if let snap = entry.snapshot {
                 HStack(spacing: 12) {
-                    metric("烟", "\(snap.todaySmokeCount)")
+                    metric("烟", snap.todaySmokeCount.map { "\($0)" } ?? "未知")
                     metric("消费", snap.todaySpendCents.map { String(format: "¥%.2f", Double($0) / 100.0) } ?? "未知")
                     metric("睡眠", snap.sleepMinutes.map { "\($0)m" } ?? "未知")
                 }

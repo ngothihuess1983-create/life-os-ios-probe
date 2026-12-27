@@ -7,6 +7,7 @@ import WidgetKit
 public enum ProbeStoreError: LocalizedError {
     case eventTampered(String)
     case sequenceConflict(originId: String, seq: Int64)
+    case invalidParent(String)
 
     public var errorDescription: String? {
         switch self {
@@ -14,6 +15,8 @@ public enum ProbeStoreError: LocalizedError {
             return "event_conflict: content mismatch for \(id)"
         case .sequenceConflict(let origin, let seq):
             return "sequence_conflict: (\(origin), \(seq)) already occupied"
+        case .invalidParent(let detail):
+            return "invalid_parent: \(detail)"
         }
     }
 }
@@ -21,8 +24,11 @@ public enum ProbeStoreError: LocalizedError {
 public struct StoredSummary: Sendable, Equatable {
     public let originId: String
     public let totalEvents: Int
-    public let todaySmokeCount: Int
+    /// Nil means no smoke fact logged today (unknown, never coerced to 0).
+    public let todaySmokeCount: Int?
+    /// Nil means no expense logged today (unknown, never coerced to 0).
     public let todaySpendCents: Int?
+    /// Nil means sleep unknown / empty / explicitly cleared to null.
     public let latestSleepMinutes: Int?
     public let conflictCount: Int
     public let watermarks: [String: Int64]
@@ -42,6 +48,7 @@ public final class ProbeStore: @unchecked Sendable {
     public let dbPool: DatabasePool
     public let databaseURL: URL
     public let originId: String
+    public let backupExclusionStatus: String
 
     public init(directoryURL: URL? = nil) throws {
         let baseDir: URL
@@ -58,11 +65,16 @@ public final class ProbeStore: @unchecked Sendable {
         }
         try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
 
-        // Exclude local SQLite directory from iCloud Backup per Apple guidelines.
+        // Exclude local SQLite directory from iCloud Backup and record exact status instead of swallowing errors.
         var resourceValues = URLResourceValues()
         resourceValues.isExcludedFromBackup = true
         var mutableDir = baseDir
-        try? mutableDir.setResourceValues(resourceValues)
+        do {
+            try mutableDir.setResourceValues(resourceValues)
+            self.backupExclusionStatus = "excluded"
+        } catch {
+            self.backupExclusionStatus = "warn: \(error.localizedDescription)"
+        }
 
         let dbURL = baseDir.appendingPathComponent("lifeos.sqlite", isDirectory: false)
         self.databaseURL = dbURL
@@ -145,7 +157,14 @@ public final class ProbeStore: @unchecked Sendable {
 
         return try dbPool.write { db in
             if let existing = try Self.fetchEvent(db, eventId: eventId) {
-                if existing.kind == kind && existing.entityId == entityId && existing.payload == payload {
+                let matchesAll = existing.originId == originId
+                    && existing.entityId == entityId
+                    && existing.parents == parents
+                    && existing.kind == kind
+                    && existing.occurredAt == occurredAt
+                    && existing.timezone == timezone
+                    && existing.payload == payload
+                if matchesAll {
                     return existing
                 }
                 throw ProbeStoreError.eventTampered(eventId)
@@ -165,6 +184,7 @@ public final class ProbeStore: @unchecked Sendable {
                 """,
                 arguments: [eventId, originId, nextSeq, entityId, parentsJSON, kind, occurredAt, timezone, payloadJSON]
             )
+            try Self.validateGraphIntegrity(db, addedIds: [eventId])
             try db.execute(
                 sql: """
                     INSERT INTO sync_cursors(origin_id, received_seq) VALUES (?, ?)
@@ -187,7 +207,7 @@ public final class ProbeStore: @unchecked Sendable {
         }
     }
 
-    /// Ingests remote events in a single transaction, enforcing idempotency, conflict checks,
+    /// Ingests remote events in a single transaction, enforcing idempotency, conflict/DAG checks,
     /// and strictly contiguous per-origin watermark advancement.
     @discardableResult
     public func ingestRemoteEvents(_ incoming: [SyncEvent]) throws -> Int {
@@ -198,10 +218,13 @@ public final class ProbeStore: @unchecked Sendable {
         }
 
         return try dbPool.write { db in
-            var inserted = 0
+            var addedIds: [String] = []
             var touchedOrigins = Set<String>()
 
             for event in sorted {
+                if event.parents.contains(event.eventId) || Set(event.parents).count != event.parents.count {
+                    throw ProbeStoreError.invalidParent("self or duplicate parent on \(event.eventId)")
+                }
                 let parentsJSON = try Self.encodeJSON(event.parents)
                 let payloadJSON = try Self.encodeJSON(event.payload)
 
@@ -238,8 +261,12 @@ public final class ProbeStore: @unchecked Sendable {
                         payloadJSON
                     ]
                 )
-                inserted += 1
+                addedIds.append(event.eventId)
                 touchedOrigins.insert(event.originId)
+            }
+
+            if !addedIds.isEmpty {
+                try Self.validateGraphIntegrity(db, addedIds: addedIds)
             }
 
             // Recompute strictly contiguous watermarks for each touched origin.
@@ -270,7 +297,36 @@ public final class ProbeStore: @unchecked Sendable {
                     arguments: [origin, cursor]
                 )
             }
-            return inserted
+            return addedIds.count
+        }
+    }
+
+    private static func validateGraphIntegrity(_ db: Database, addedIds: [String]) throws {
+        // 1. Cross-entity parent reference check (matches hub/src/store.mjs).
+        let wrongEntity = try Int.fetchOne(db, sql: """
+            SELECT 1 FROM events child, json_each(child.parents) ref
+            JOIN events parent ON parent.event_id = ref.value
+            WHERE child.parents <> '[]' AND child.entity_id <> parent.entity_id
+            LIMIT 1
+        """)
+        if wrongEntity != nil {
+            throw ProbeStoreError.invalidParent("cross-entity parent reference")
+        }
+
+        // 2. Cycle check via recursive CTE.
+        let addedJSON = try encodeJSON(addedIds)
+        let hasCycle = try Int.fetchOne(db, sql: """
+            WITH RECURSIVE ancestors(root, id) AS (
+                SELECT e.event_id, p.value FROM events e, json_each(e.parents) p
+                WHERE e.event_id IN (SELECT value FROM json_each(?))
+                UNION
+                SELECT a.root, p.value FROM ancestors a
+                JOIN events e ON e.event_id = a.id, json_each(e.parents) p
+            )
+            SELECT 1 FROM ancestors WHERE root = id LIMIT 1
+        """, arguments: [addedJSON])
+        if hasCycle != nil {
+            throw ProbeStoreError.invalidParent("parent cycle detected")
         }
     }
 
@@ -287,7 +343,7 @@ public final class ProbeStore: @unchecked Sendable {
         }
     }
 
-    /// Per `sync-v1.md`: client requests may ONLY upload events created by `self.originId` (otherwise Hub returns 409 `invalid_origin`).
+    /// Per `sync-v1.md`: client requests may ONLY upload events created by `self.originId`.
     public func localEventsMissing(forPeerHave peerHave: [String: Int64], limit: Int = 128) throws -> [SyncEvent] {
         try dbPool.read { db in
             let afterSeq = peerHave[originId] ?? 0
@@ -364,6 +420,8 @@ public final class ProbeStore: @unchecked Sendable {
         }
     }
 
+    /// Computes today's summary strictly from active DAG heads (honoring edits, `resolve`,
+    /// conflict isolation, explicit `null` resets, and keeping unlogged metrics as `nil`).
     public func summarize(limitRecent: Int = 25) throws -> StoredSummary {
         try dbPool.read { db in
             let total = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM events") ?? 0
@@ -391,42 +449,51 @@ public final class ProbeStore: @unchecked Sendable {
             )
             let contiguousEvents = try allRows.map(Self.decodeRow)
 
-            var smokeCount = 0
-            var spendCents: Int? = nil
-            var sleepMinutes: Int? = nil
-
-            var headsByEntity: [String: Set<String>] = [:]
-            var referencedParents: [String: Set<String>] = [:]
+            var eventsByEntity: [String: [SyncEvent]] = [:]
+            var referencedParentsByEntity: [String: Set<String>] = [:]
 
             for ev in contiguousEvents {
-                headsByEntity[ev.entityId, default: []].insert(ev.eventId)
+                eventsByEntity[ev.entityId, default: []].append(ev)
                 for p in ev.parents {
-                    referencedParents[ev.entityId, default: []].insert(p)
-                }
-
-                if let evDate = SyncDateCodec.parseUTCISO8601(ev.occurredAt), evDate >= startOfToday {
-                    switch ev.kind {
-                    case "smoke.add":
-                        smokeCount += ev.payload["count"]?.intValue ?? 1
-                    case "expense.add":
-                        if let cents = ev.payload["amount_cents"]?.intValue {
-                            spendCents = (spendCents ?? 0) + cents
-                        }
-                    case "sleep.sample":
-                        if let mins = ev.payload["minutes"]?.intValue {
-                            sleepMinutes = mins
-                        }
-                    default:
-                        break
-                    }
+                    referencedParentsByEntity[ev.entityId, default: []].insert(p)
                 }
             }
 
+            var smokeCount: Int? = nil
+            var spendCents: Int? = nil
+            var sleepMinutes: Int? = nil
             var conflicts = 0
-            for (entity, allIds) in headsByEntity {
-                let leaves = allIds.subtracting(referencedParents[entity] ?? [])
-                if leaves.count > 1 {
+
+            for (entityId, entityEvents) in eventsByEntity {
+                let referenced = referencedParentsByEntity[entityId] ?? []
+                let activeHeads = entityEvents.filter { !referenced.contains($0.eventId) }
+
+                if activeHeads.count > 1 {
+                    // Conflicted entity: never silently pick one by timestamp.
                     conflicts += 1
+                    continue
+                }
+                guard let head = activeHeads.first else { continue }
+                guard let evDate = SyncDateCodec.parseUTCISO8601(head.occurredAt), evDate >= startOfToday else {
+                    continue
+                }
+
+                let isResolvedOrMatch = head.kind == "resolve"
+                if head.kind == "smoke.add" || (isResolvedOrMatch && entityId.hasPrefix("smoke-")) {
+                    if let c = head.payload["count"]?.intValue {
+                        smokeCount = (smokeCount ?? 0) + c
+                    }
+                } else if head.kind == "expense.add" || (isResolvedOrMatch && entityId.hasPrefix("exp-")) {
+                    if let cents = head.payload["amount_cents"]?.intValue {
+                        spendCents = (spendCents ?? 0) + cents
+                    }
+                } else if head.kind == "sleep.sample" || (isResolvedOrMatch && entityId.hasPrefix("sleep-")) {
+                    // Explicitly overwrite even when `minutes` is `.null` (420 -> null resets to unknown).
+                    if let minutesVal = head.payload["minutes"] {
+                        sleepMinutes = minutesVal.intValue
+                    } else {
+                        sleepMinutes = nil
+                    }
                 }
             }
 

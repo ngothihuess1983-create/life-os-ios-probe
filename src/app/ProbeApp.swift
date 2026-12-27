@@ -42,13 +42,14 @@ struct ProbeRootView: View {
                     row("构建版本", targetFlavor)
                     row("本机副本 ID", summary?.originId ?? ProbeStore.shared.originId)
                     row("SQLite 完整性", integrityText)
+                    row("iCloud 备份排除", ProbeStore.shared.backupExclusionStatus)
                     row("App Group", "\(groupInfo.groupId) (\(groupInfo.source))")
                     row("共享容器", groupInfo.isAvailable ? "可用 ✅" : "不可用 ⚠️")
                     row("Widget 快照", snapshotStatus)
                 }
 
                 Section("今日冷静事实（漏记标未知）") {
-                    row("今日抽烟", "\(summary?.todaySmokeCount ?? 0) 支")
+                    row("今日抽烟", summary?.todaySmokeCount.map { "\($0) 支" } ?? "未知")
                     row("今日消费", summary?.todaySpendCents.map { String(format: "¥%.2f", Double($0) / 100.0) } ?? "未知")
                     row("今日睡眠", summary?.latestSleepMinutes.map { "\($0) 分钟" } ?? "未知")
                     row("累计事件 / 冲突", "\(summary?.totalEvents ?? 0) 条 / \(summary?.conflictCount ?? 0) 冲突")
@@ -149,10 +150,10 @@ struct ProbeRootView: View {
                 }
                 hub.onHealthPullRequested = { reqId in
                     let res = await runSleepProbe(triggerSync: false)
-                    await hub.syncNow()
+                    let synced = await hub.syncNow()
                     await hub.sendHealthResult(
                         requestId: reqId,
-                        status: res.wireStatus
+                        status: synced ? res.wireStatus : "error"
                     )
                     reloadLocalState()
                 }

@@ -35,7 +35,7 @@ public struct WidgetSnapshot: Codable, Sendable, Equatable {
     public let updatedAtMs: Int64
     public let probeToken: String
     public let totalEvents: Int
-    public let todaySmokeCount: Int
+    public let todaySmokeCount: Int?
     public let todaySpendCents: Int?
     public let sleepMinutes: Int?
     public let lastSyncNote: String
@@ -45,7 +45,7 @@ public struct WidgetSnapshot: Codable, Sendable, Equatable {
         updatedAtMs: Int64,
         probeToken: String,
         totalEvents: Int,
-        todaySmokeCount: Int,
+        todaySmokeCount: Int?,
         todaySpendCents: Int?,
         sleepMinutes: Int?,
         lastSyncNote: String,

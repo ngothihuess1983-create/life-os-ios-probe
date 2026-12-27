@@ -131,35 +131,37 @@ public final class HubClient: ObservableObject {
         }
     }
 
-    public func syncNow() async {
+    @discardableResult
+    public func syncNow() async -> Bool {
         if isSyncing {
             syncQueued = true
-            return
+            return false
         }
         isSyncing = true
         defer {
             isSyncing = false
             if syncQueued {
                 syncQueued = false
-                Task { await self.syncNow() }
+                Task { _ = await self.syncNow() }
             }
         }
 
         _ = store.drainInboxCommands()
         guard let url = endpointURL("/sync") else {
-            lastSyncStatus = "无效 Hub 地址"
-            return
+            lastSyncStatus = "拒绝连接：仅允许家庭内网地址 (RFC1918/回环)"
+            return false
         }
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanToken.isEmpty else {
             lastSyncStatus = "缺少 Bearer Token"
-            return
+            return false
         }
 
         let started = Date()
         var totalSent = 0
         var totalReceived = 0
         var remoteHave: [String: Int64] = [:]
+        var converged = false
 
         do {
             for round in 0..<64 {
@@ -178,15 +180,19 @@ public final class HubClient: ObservableObject {
                 let (data, resp) = try await session.data(for: req)
                 guard let http = resp as? HTTPURLResponse else {
                     lastSyncStatus = "同步失败: 非 HTTP 响应"
-                    return
+                    return false
                 }
                 if http.statusCode != 200 {
                     let code = (try? JSONDecoder().decode(HubErrorResponse.self, from: data))?.error ?? "http_\(http.statusCode)"
                     lastSyncStatus = "同步拒绝 (\(http.statusCode) \(code))"
-                    return
+                    return false
                 }
 
                 let reply = try JSONDecoder().decode(SyncResponse.self, from: data)
+                guard reply.version == 1 else {
+                    lastSyncStatus = "协议版本不匹配 (v\(reply.version))"
+                    return false
+                }
                 totalSent += outgoing.count
                 remoteHave = reply.have
                 if !reply.events.isEmpty {
@@ -196,16 +202,24 @@ public final class HubClient: ObservableObject {
 
                 let nextOutgoing = try store.localEventsMissing(forPeerHave: remoteHave, limit: 1)
                 if !reply.more && nextOutgoing.isEmpty {
+                    converged = true
                     break
                 }
             }
 
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             lastRTTMs = ms
-            lastSyncStatus = "同步成功 +\(totalReceived)/↑\(totalSent) (\(ms)ms)"
             onDataChanged?()
+            if converged {
+                lastSyncStatus = "同步成功 +\(totalReceived)/↑\(totalSent) (\(ms)ms)"
+                return true
+            } else {
+                lastSyncStatus = "同步未收敛（超出 64 页上限，+\(totalReceived)/↑\(totalSent)）"
+                return false
+            }
         } catch {
             lastSyncStatus = "离线/失败: \(error.localizedDescription)"
+            return false
         }
     }
 
@@ -265,21 +279,27 @@ public final class HubClient: ObservableObject {
                 fallbackPollTask?.cancel()
                 wsState = "connected"
 
-                let payloadData: Data?
+                let payloadData: Data
                 switch message {
-                case .string(let s): payloadData = Data(s.utf8)
-                case .data(let d): payloadData = d
-                @unknown default: payloadData = nil
+                case .string(let s):
+                    payloadData = Data(s.utf8)
+                case .data:
+                    // Per sync-v1.md, only UTF-8 JSON text frames are valid.
+                    task.cancel(with: .unsupportedData, reason: nil)
+                    continue
+                @unknown default:
+                    continue
                 }
-                guard let payloadData,
-                      let decoded = try? JSONDecoder().decode(WSIncomingMessage.self, from: payloadData) else {
+                guard let decoded = try? JSONDecoder().decode(WSIncomingMessage.self, from: payloadData) else {
                     continue
                 }
                 switch decoded.type {
                 case "hello":
                     wsState = "connected (v\(decoded.version ?? 1) · \(decoded.replica ?? "hub"))"
+                    // Per sync-v1.md: always run catch-up sync upon every successful foreground WS connection.
+                    Task { _ = await self.syncNow() }
                 case "changed":
-                    await syncNow()
+                    _ = await syncNow()
                 case "health.pull":
                     if let reqId = decoded.requestId {
                         await onHealthPullRequested?(reqId)
@@ -352,17 +372,36 @@ public final class HubClient: ObservableObject {
 
     private func endpointURL(_ path: String) -> URL? {
         let trimmed = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        return URL(string: trimmed + path)
+        guard let url = URL(string: trimmed + path),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http",
+              let host = url.host,
+              Self.isAllowedLANHost(host) else {
+            return nil
+        }
+        return url
     }
 
     private func wsEndpointURL() -> URL? {
         let trimmed = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if trimmed.hasPrefix("http://") {
-            return URL(string: "ws://" + trimmed.dropFirst("http://".count) + "/ws")
+        guard trimmed.lowercased().hasPrefix("http://"),
+              let url = URL(string: "ws://" + trimmed.dropFirst("http://".count) + "/ws"),
+              let host = url.host,
+              Self.isAllowedLANHost(host) else {
+            return nil
         }
-        if trimmed.hasPrefix("https://") {
-            return URL(string: "wss://" + trimmed.dropFirst("https://".count) + "/ws")
-        }
-        return nil
+        return url
+    }
+
+    /// Strictly restricts plaintext Bearer Token traffic to loopback or RFC1918 home LAN IPv4 addresses.
+    public static func isAllowedLANHost(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        if lower == "127.0.0.1" || lower == "localhost" { return true }
+        let parts = lower.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        let octets = parts.compactMap { Int($0) }
+        guard octets.count == 4, octets.allSatisfy({ $0 >= 0 && $0 <= 255 }) else { return false }
+        let (a, b) = (octets[0], octets[1])
+        return a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168)
     }
 }
