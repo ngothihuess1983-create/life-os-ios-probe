@@ -21,7 +21,8 @@ def build_source(
 
     entitlements = []
     privacy = {
-        "NSLocalNetworkUsageDescription": "Life OS 需要访问家庭局域网以与本机 Windows Hub 双向同步生活记录与实时通知。"
+        "NSLocalNetworkUsageDescription": "Life OS 需要访问家庭局域网以与本机 Windows Hub 双向同步生活记录与实时通知。",
+        "NSLocationWhenInUseUsageDescription": "Life OS 仅通过设备系统定位获取经纬度用于日历天气，绝不使用 IP 定位，且不会上传位置至家庭 Hub。",
     }
     if flavor == "full":
         entitlements = [

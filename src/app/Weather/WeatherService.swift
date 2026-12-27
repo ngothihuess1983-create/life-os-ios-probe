@@ -1,0 +1,334 @@
+import Foundation
+import CoreLocation
+import Combine
+import SwiftUI
+
+/// 8 WMO weather atmospheres + day/night variant for 「天光入池」 calendar sky & future M4 Metal shader.
+enum SkyWeatherKind: String, CaseIterable, Codable, Identifiable, Sendable {
+    case clearDay, clearNight, partlyCloudy, overcast, fog, lightRain, heavyRain, thunderstorm, snow
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .clearDay: "晴昼"
+        case .clearNight: "晴夜"
+        case .partlyCloudy: "多云"
+        case .overcast: "阴天"
+        case .fog: "轻雾"
+        case .lightRain: "小雨"
+        case .heavyRain: "大雨"
+        case .thunderstorm: "雷暴"
+        case .snow: "降雪"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .clearDay: "sun.max.fill"
+        case .clearNight: "moon.stars.fill"
+        case .partlyCloudy: "cloud.sun.fill"
+        case .overcast: "cloud.fill"
+        case .fog: "cloud.fog.fill"
+        case .lightRain: "cloud.drizzle.fill"
+        case .heavyRain: "cloud.heavyrain.fill"
+        case .thunderstorm: "cloud.bolt.rain.fill"
+        case .snow: "cloud.snow.fill"
+        }
+    }
+
+    static func fromWMO(_ code: Int, isDay: Bool) -> SkyWeatherKind {
+        switch code {
+        case 0: return isDay ? .clearDay : .clearNight
+        case 1, 2: return .partlyCloudy
+        case 3: return .overcast
+        case 45, 48: return .fog
+        case 51, 53, 55, 56, 57, 61, 80: return .lightRain
+        case 63, 65, 66, 67, 81, 82: return .heavyRain
+        case 71, 73, 75, 77, 85, 86: return .snow
+        case 95, 96, 99: return .thunderstorm
+        default: return isDay ? .partlyCloudy : .clearNight
+        }
+    }
+
+    func skyColors(dark: Bool) -> [Color] {
+        switch self {
+        case .clearDay:
+            return dark
+                ? [Color(red: 0.16, green: 0.24, blue: 0.34), Color(red: 0.24, green: 0.22, blue: 0.18)]
+                : [Color(red: 0.72, green: 0.85, blue: 0.96), Color(red: 0.97, green: 0.91, blue: 0.80)]
+        case .clearNight:
+            return [Color(red: 0.09, green: 0.13, blue: 0.24), Color(red: 0.15, green: 0.19, blue: 0.32)]
+        case .partlyCloudy:
+            return dark
+                ? [Color(red: 0.16, green: 0.20, blue: 0.27), Color(red: 0.20, green: 0.22, blue: 0.25)]
+                : [Color(red: 0.79, green: 0.86, blue: 0.93), Color(red: 0.91, green: 0.90, blue: 0.88)]
+        case .overcast:
+            return dark
+                ? [Color(red: 0.15, green: 0.17, blue: 0.20), Color(red: 0.19, green: 0.20, blue: 0.22)]
+                : [Color(red: 0.78, green: 0.81, blue: 0.84), Color(red: 0.86, green: 0.87, blue: 0.88)]
+        case .fog:
+            return dark
+                ? [Color(red: 0.18, green: 0.19, blue: 0.21), Color(red: 0.23, green: 0.24, blue: 0.25)]
+                : [Color(red: 0.85, green: 0.87, blue: 0.88), Color(red: 0.92, green: 0.91, blue: 0.89)]
+        case .lightRain:
+            return dark
+                ? [Color(red: 0.11, green: 0.18, blue: 0.27), Color(red: 0.16, green: 0.23, blue: 0.31)]
+                : [Color(red: 0.67, green: 0.79, blue: 0.89), Color(red: 0.80, green: 0.86, blue: 0.91)]
+        case .heavyRain:
+            return dark
+                ? [Color(red: 0.08, green: 0.14, blue: 0.23), Color(red: 0.12, green: 0.18, blue: 0.27)]
+                : [Color(red: 0.54, green: 0.68, blue: 0.82), Color(red: 0.70, green: 0.77, blue: 0.84)]
+        case .thunderstorm:
+            return [Color(red: 0.13, green: 0.15, blue: 0.26), Color(red: 0.24, green: 0.22, blue: 0.34)]
+        case .snow:
+            return dark
+                ? [Color(red: 0.16, green: 0.21, blue: 0.28), Color(red: 0.22, green: 0.27, blue: 0.33)]
+                : [Color(red: 0.83, green: 0.90, blue: 0.97), Color(red: 0.95, green: 0.97, blue: 0.99)]
+        }
+    }
+}
+
+struct WeatherDayForecast: Identifiable, Codable, Hashable, Sendable {
+    let date: String
+    let weatherCode: Int
+    let minTempC: Double
+    let maxTempC: Double
+    var id: String { date }
+    var kind: SkyWeatherKind { SkyWeatherKind.fromWMO(weatherCode, isDay: true) }
+}
+
+struct WeatherReport: Codable, Equatable, Sendable {
+    let cityName: String
+    let sourceLabel: String
+    let latitude: Double
+    let longitude: Double
+    let temperatureC: Double
+    let apparentC: Double
+    let humidityPct: Int
+    let windKmh: Double
+    let weatherCode: Int
+    let isDay: Bool
+    let daily: [WeatherDayForecast]
+    let updatedAt: Date
+
+    var kind: SkyWeatherKind { SkyWeatherKind.fromWMO(weatherCode, isDay: isDay) }
+}
+
+private struct OpenMeteoResponse: Decodable {
+    struct Current: Decodable {
+        let temperature_2m: Double
+        let apparent_temperature: Double
+        let relative_humidity_2m: Int
+        let wind_speed_10m: Double
+        let weather_code: Int
+        let is_day: Int
+    }
+    struct Daily: Decodable {
+        let time: [String]
+        let weather_code: [Int]
+        let temperature_2m_max: [Double]
+        let temperature_2m_min: [Double]
+    }
+    let current: Current
+    let daily: Daily
+}
+
+/// Pure system-GPS + offline-city Open-Meteo weather engine. NEVER falls back to IP geolocation (VPN-safe).
+@MainActor
+final class WeatherService: NSObject, ObservableObject, CLLocationManagerDelegate {
+    static let shared = WeatherService()
+
+    @Published var report: WeatherReport?
+    @Published var previewKind: SkyWeatherKind? = nil
+    @Published var statusNote: String = ""
+    @Published var loading = false
+    @Published var selectedCity: WeatherCity?
+
+    private let manager = CLLocationManager()
+    private var authContinuation: CheckedContinuation<CLAuthorizationStatus, Never>?
+    private var locationContinuation: CheckedContinuation<(Double, Double), Error>?
+    private var locationTimeoutTask: Task<Void, Never>?
+    private let cacheKey = "lifeos.weather.report.v1"
+    private let cityKey = "lifeos.weather.city.v1"
+    private let cacheTTL: TimeInterval = 30 * 60
+
+    override init() {
+        super.init()
+        manager.delegate = self
+        manager.desiredAccuracy = kCLLocationAccuracyKilometer
+        if let data = UserDefaults.standard.data(forKey: cityKey),
+           let saved = try? JSONDecoder().decode(WeatherCity.self, from: data) {
+            selectedCity = saved
+        }
+        if let data = UserDefaults.standard.data(forKey: cacheKey),
+           let cached = try? JSONDecoder().decode(WeatherReport.self, from: data) {
+            report = cached
+        }
+    }
+
+    var effectiveKind: SkyWeatherKind {
+        previewKind ?? report?.kind ?? .clearDay
+    }
+
+    func chooseManualCity(_ city: WeatherCity) async {
+        selectedCity = city
+        if let data = try? JSONEncoder().encode(city) {
+            UserDefaults.standard.set(data, forKey: cityKey)
+        }
+        await refresh(force: true)
+    }
+
+    func useSystemGPS() async {
+        selectedCity = nil
+        UserDefaults.standard.removeObject(forKey: cityKey)
+        await refresh(force: true)
+    }
+
+    func refreshIfNeeded() async {
+        guard UserDefaults.standard.object(forKey: "calendarWeatherEnabled") as? Bool ?? true else { return }
+        if let existing = report, Date().timeIntervalSince(existing.updatedAt) < cacheTTL {
+            return
+        }
+        await refresh(force: false)
+    }
+
+    func refresh(force: Bool) async {
+        guard !loading else { return }
+        guard UserDefaults.standard.object(forKey: "calendarWeatherEnabled") as? Bool ?? true else {
+            statusNote = "日历天气已在设置中暂停联网"
+            return
+        }
+        loading = true
+        defer { loading = false }
+
+        do {
+            let coord: (lat: Double, lon: Double, label: String, source: String)
+            if let city = selectedCity {
+                coord = (city.latitude, city.longitude, city.name, "手动选城")
+            } else {
+                let (lat, lon) = try await requestSystemLocation()
+                let nearest = CityCatalog.nearest(latitude: lat, longitude: lon)
+                coord = (lat, lon, nearest?.name ?? "当前位置", "系统定位")
+            }
+            let fetched = try await fetchOpenMeteo(lat: coord.lat, lon: coord.lon, cityName: coord.label, source: coord.source)
+            report = fetched
+            statusNote = "已更新"
+            if let data = try? JSONEncoder().encode(fetched) {
+                UserDefaults.standard.set(data, forKey: cacheKey)
+            }
+        } catch {
+            if report != nil {
+                statusNote = "暂无法更新，保留上次缓存"
+            } else {
+                statusNote = error.localizedDescription
+            }
+        }
+    }
+
+    private func requestSystemLocation() async throws -> (Double, Double) {
+        var status = manager.authorizationStatus
+        if status == .notDetermined {
+            status = await withCheckedContinuation { continuation in
+                authContinuation?.resume(returning: manager.authorizationStatus)
+                authContinuation = continuation
+                manager.requestWhenInUseAuthorization()
+            }
+        }
+        guard status == .authorizedWhenInUse || status == .authorizedAlways else {
+            throw NSError(domain: "LifeOSWeather", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "未开启系统定位权限，请点上方天气胶囊手动选城（绝不用 IP 猜测）。"
+            ])
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            locationTimeoutTask?.cancel()
+            locationContinuation?.resume(throwing: CancellationError())
+            locationContinuation = continuation
+            locationTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(12))
+                guard let self, let pending = self.locationContinuation else { return }
+                self.locationContinuation = nil
+                pending.resume(throwing: NSError(domain: "LifeOSWeather", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "系统定位超时，可在天气胶囊里直接搜索并选择城市。"
+                ]))
+            }
+            manager.requestLocation()
+        }
+    }
+
+    nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let status = manager.authorizationStatus
+        Task { @MainActor in
+            guard status != .notDetermined else { return }
+            self.authContinuation?.resume(returning: status)
+            self.authContinuation = nil
+        }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let loc = locations.last else { return }
+        let lat = loc.coordinate.latitude
+        let lon = loc.coordinate.longitude
+        Task { @MainActor in
+            self.locationTimeoutTask?.cancel()
+            self.locationTimeoutTask = nil
+            self.locationContinuation?.resume(returning: (lat, lon))
+            self.locationContinuation = nil
+        }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        let message = error.localizedDescription
+        Task { @MainActor in
+            self.locationTimeoutTask?.cancel()
+            self.locationTimeoutTask = nil
+            self.locationContinuation?.resume(throwing: NSError(
+                domain: "LifeOSWeather", code: 3, userInfo: [NSLocalizedDescriptionKey: message]
+            ))
+            self.locationContinuation = nil
+        }
+    }
+
+    private func fetchOpenMeteo(lat: Double, lon: Double, cityName: String, source: String) async throws -> WeatherReport {
+        var comps = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
+        comps.queryItems = [
+            URLQueryItem(name: "latitude", value: String(format: "%.4f", lat)),
+            URLQueryItem(name: "longitude", value: String(format: "%.4f", lon)),
+            URLQueryItem(name: "current", value: "temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day"),
+            URLQueryItem(name: "daily", value: "weather_code,temperature_2m_max,temperature_2m_min"),
+            URLQueryItem(name: "forecast_days", value: "7"),
+            URLQueryItem(name: "timezone", value: "auto")
+        ]
+        guard let url = comps.url else { throw URLError(.badURL) }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        let decoded = try JSONDecoder().decode(OpenMeteoResponse.self, from: data)
+        let count = min(decoded.daily.time.count, decoded.daily.weather_code.count,
+                        decoded.daily.temperature_2m_min.count, decoded.daily.temperature_2m_max.count)
+        let days = (0..<count).map { idx in
+            WeatherDayForecast(
+                date: decoded.daily.time[idx],
+                weatherCode: decoded.daily.weather_code[idx],
+                minTempC: decoded.daily.temperature_2m_min[idx],
+                maxTempC: decoded.daily.temperature_2m_max[idx]
+            )
+        }
+        return WeatherReport(
+            cityName: cityName,
+            sourceLabel: source,
+            latitude: lat,
+            longitude: lon,
+            temperatureC: decoded.current.temperature_2m,
+            apparentC: decoded.current.apparent_temperature,
+            humidityPct: decoded.current.relative_humidity_2m,
+            windKmh: decoded.current.wind_speed_10m,
+            weatherCode: decoded.current.weather_code,
+            isDay: decoded.current.is_day == 1,
+            daily: days,
+            updatedAt: Date()
+        )
+    }
+}

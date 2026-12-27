@@ -2,8 +2,11 @@ import SwiftUI
 
 struct PoolCalendar: View {
     @Binding var date: Date
+    var skyKind: SkyWeatherKind? = nil
     @EnvironmentObject private var model: LifeModel
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduce
+    @AppStorage("calendarWeatherFXEnabled") private var weatherFXEnabled = true
     @State private var point = CGPoint.zero
     @State private var pulse = 0
     private let row: CGFloat = 54
@@ -132,10 +135,12 @@ struct PoolCalendar: View {
                 let touch = point
                 let reduced = reduce
                 let summary = dailyLedgerSummary
+                let poolColors = (weatherFXEnabled ? skyKind : nil)?.skyColors(dark: scheme == .dark)
+                    ?? [Ink.blue.opacity(0.04), Ink.blue.opacity(0.18)]
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 7), spacing: 0) {
                     ForEach(0..<42, id: \.self) { index in cell(index, width: geo.size.width, summary: summary) }
                 }
-                .background(LinearGradient(colors: [Ink.blue.opacity(0.04), Ink.blue.opacity(0.18)],
+                .background(LinearGradient(colors: poolColors,
                                            startPoint: .topLeading, endPoint: .bottomTrailing))
                 .clipShape(RoundedRectangle(cornerRadius: 18))
                 .simultaneousGesture(scrub(geo.size.width))

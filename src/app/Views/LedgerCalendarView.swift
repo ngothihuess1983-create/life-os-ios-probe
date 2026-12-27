@@ -1,11 +1,13 @@
 import SwiftUI
 
-/// Secondary Water Pool Calendar page pushed from Tab 2 (`记账`), matching Cungen 0.8.6.1's streamlined bottom layout:
-/// monthly summary (count / expense / income / net) + upcoming recurring + selected day receipt stubs.
+/// Secondary Water Pool Calendar page pushed from Tab 2 (`记账`), featuring 「天光入池」 pure-GPS weather capsule,
+/// 7-day forecast + offline 112-city search, daily income/expense in cells, and Cungen 0.8.6.1's streamlined bottom layout.
 struct LedgerCalendarView: View {
     @EnvironmentObject private var model: LifeModel
+    @ObservedObject private var weather = WeatherService.shared
     @Environment(\.colorScheme) private var scheme
     @State private var date = Date()
+    @State private var showWeatherSheet = false
 
     private var dayKey: String { Day.key(date) }
     private var monthPrefix: String { LedgerFormat.monthPrefix(of: date) }
@@ -36,7 +38,9 @@ struct LedgerCalendarView: View {
         let accountById = Dictionary(uniqueKeysWithValues: model.ledger.accounts.map { ($0.id, $0) })
         ScrollView {
             VStack(spacing: 18) {
-                PoolCalendar(date: $date)
+                weatherCapsuleBar
+
+                PoolCalendar(date: $date, skyKind: weather.effectiveKind)
 
                 // Streamlined monthly summary (Cungen 0.8.6.1 layout)
                 VStack(alignment: .leading, spacing: 10) {
@@ -154,6 +158,48 @@ struct LedgerCalendarView: View {
         .background(Desk())
         .navigationTitle("水池日历")
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            await weather.refreshIfNeeded()
+        }
+        .sheet(isPresented: $showWeatherSheet) {
+            WeatherDetailSheet()
+        }
+    }
+
+    private var weatherCapsuleBar: some View {
+        Button {
+            showWeatherSheet = true
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: weather.effectiveKind.symbol)
+                    .foregroundStyle(PaperPalette.vermilion)
+                if let r = weather.report {
+                    Text("\(r.cityName) · \(weather.previewKind?.title ?? r.kind.title) \(Int(r.temperatureC.rounded()))°")
+                        .font(.caption.weight(.bold).monospacedDigit())
+                    if weather.previewKind != nil {
+                        Text("预览")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(PaperPalette.vermilion.opacity(0.16), in: Capsule())
+                            .foregroundStyle(PaperPalette.vermilion)
+                    }
+                } else {
+                    Text(weather.loading ? "正在获取天光天气…" : "天光天气 · 点按定位或选城")
+                        .font(.caption.weight(.semibold))
+                }
+                Spacer()
+                Text("7 日预报")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .lens()
+        }
+        .buttonStyle(.plain)
     }
 
     private func miniMetric(_ title: String, _ value: String, _ color: Color) -> some View {
@@ -162,6 +208,148 @@ struct LedgerCalendarView: View {
             Text(value)
                 .font(.subheadline.weight(.bold).monospacedDigit())
                 .foregroundStyle(color)
+        }
+    }
+}
+
+private struct WeatherDetailSheet: View {
+    @ObservedObject private var weather = WeatherService.shared
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("calendarWeatherEnabled") private var weatherEnabled = true
+    @AppStorage("calendarWeatherFXEnabled") private var weatherFXEnabled = true
+    @State private var cityQuery = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let r = weather.report {
+                    Section("实时天光（\(r.cityName) · \(r.sourceLabel)）") {
+                        HStack {
+                            Image(systemName: r.kind.symbol)
+                                .font(.title)
+                                .foregroundStyle(PaperPalette.vermilion)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(Int(r.temperatureC.rounded()))°C · \(r.kind.title)")
+                                    .font(.title3.bold().monospacedDigit())
+                                Text("体感 \(Int(r.apparentC.rounded()))° · 湿度 \(r.humidityPct)% · 风速 \(Int(r.windKmh.rounded())) km/h")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("刷新") { Task { await weather.refresh(force: true) } }
+                                .font(.caption.weight(.bold))
+                                .disabled(weather.loading)
+                        }
+                        Text("更新于 \(r.updatedAt, format: .dateTime.hour().minute()) · 纯系统定位/手动选城，绝不走 IP 定位")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if !r.daily.isEmpty {
+                        Section("未来 7 天温条预报") {
+                            let minAll = r.daily.map(\.minTempC).min() ?? 0
+                            let maxAll = r.daily.map(\.maxTempC).max() ?? 30
+                            let span = max(1.0, maxAll - minAll)
+                            ForEach(r.daily) { day in
+                                HStack(spacing: 10) {
+                                    Text(LedgerFormat.shortDateLabel(day.date))
+                                        .font(.caption.weight(.semibold).monospacedDigit())
+                                        .frame(width: 42, alignment: .leading)
+                                    Image(systemName: day.kind.symbol)
+                                        .foregroundStyle(PaperPalette.blueInk)
+                                        .frame(width: 22)
+                                    Text("\(Int(day.minTempC.rounded()))°")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 30, alignment: .trailing)
+                                    GeometryReader { geo in
+                                        let left = CGFloat((day.minTempC - minAll) / span) * geo.size.width
+                                        let width = max(8, CGFloat((day.maxTempC - day.minTempC) / span) * geo.size.width)
+                                        ZStack(alignment: .leading) {
+                                            Capsule().fill(.secondary.opacity(0.14))
+                                            Capsule()
+                                                .fill(LinearGradient(colors: [Ink.blue, PaperPalette.vermilion], startPoint: .leading, endPoint: .trailing))
+                                                .frame(width: width)
+                                                .offset(x: left)
+                                        }
+                                    }
+                                    .frame(height: 6)
+                                    Text("\(Int(day.maxTempC.rounded()))°")
+                                        .font(.caption.weight(.bold).monospacedDigit())
+                                        .frame(width: 30, alignment: .trailing)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Section("实时天光") {
+                        Text(weather.statusNote.isEmpty ? "尚未获取天气，点下方启用系统定位或直接搜索城市。" : weather.statusNote)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("9 种天光氛围预览") {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            Button("跟随实时") { weather.previewKind = nil }
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .background(weather.previewKind == nil ? PaperPalette.vermilion.opacity(0.18) : Color.secondary.opacity(0.1), in: Capsule())
+                                .foregroundStyle(weather.previewKind == nil ? PaperPalette.vermilion : .primary)
+                            ForEach(SkyWeatherKind.allCases) { kind in
+                                Button {
+                                    weather.previewKind = kind
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: kind.symbol)
+                                        Text(kind.title)
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 10).padding(.vertical, 6)
+                                    .background(weather.previewKind == kind ? PaperPalette.vermilion.opacity(0.18) : Color.secondary.opacity(0.1), in: Capsule())
+                                    .foregroundStyle(weather.previewKind == kind ? PaperPalette.vermilion : .primary)
+                                }
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Section("定位方式与离线 110+ 城市搜索") {
+                    Button {
+                        Task { await weather.useSystemGPS() }
+                    } label: {
+                        Label("使用设备系统定位（GPS · 开 VPN 不漂移）", systemImage: "location.fill")
+                    }
+                    TextField("搜索城市中文 / 拼音 / 省份（如 杭州、cd、东京）", text: $cityQuery)
+                    ForEach(CityCatalog.search(cityQuery).prefix(18)) { city in
+                        Button {
+                            Task { await weather.chooseManualCity(city) }
+                        } label: {
+                            HStack {
+                                Text(city.name).font(.subheadline.weight(.medium))
+                                Text(city.region).font(.caption).foregroundStyle(.secondary)
+                                Spacer()
+                                if weather.selectedCity?.id == city.id {
+                                    Image(systemName: "checkmark").foregroundStyle(PaperPalette.vermilion)
+                                }
+                            }
+                        }
+                        .foregroundStyle(.primary)
+                    }
+                }
+
+                Section("开关") {
+                    Toggle("允许日历天气联网（Open-Meteo）", isOn: $weatherEnabled)
+                    Toggle("启用「天光入池」水池天光着色", isOn: $weatherFXEnabled)
+                }
+            }
+            .navigationTitle("天光入池天气")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+            }
         }
     }
 }

@@ -298,6 +298,8 @@ struct SettingsPage: View {
     @ObservedObject var hub: HubClient
     @EnvironmentObject private var model: LifeModel
     @AppStorage("privateMode") private var hidden = false
+    @AppStorage("calendarWeatherEnabled") private var weatherEnabled = true
+    @AppStorage("calendarWeatherFXEnabled") private var weatherFXEnabled = true
     @State private var health = ""
     @State private var integrity = ""
     @AppStorage("lastOCRMilliseconds") private var latency = -1
@@ -311,6 +313,10 @@ struct SettingsPage: View {
                 #endif
             } footer: {
                 Text("默认直接显示。打开后，系统下次刷新小组件时隐藏数字。")
+            }
+            Section("联网与外观") {
+                Toggle("日历实时天气联网（Open-Meteo）", isOn: $weatherEnabled)
+                Toggle("日历「天光入池」天光着色", isOn: $weatherFXEnabled)
             }
             #if LIFEOS_FULL_TARGET && canImport(HealthKit)
             Section("Apple 健康") {
