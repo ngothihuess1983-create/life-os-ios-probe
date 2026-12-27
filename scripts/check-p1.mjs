@@ -13,7 +13,8 @@ const widget = read('src/widget/ProbeWidget.swift');
 const dirs = ['app', 'shared', 'widget'];
 const files = dirs.flatMap(dir => {
     const root = 'src/' + dir + '/';
-    return readdirSync(new URL('../' + root, import.meta.url)).map(file => root + file);
+    return readdirSync(new URL('../' + root, import.meta.url), { recursive: true })
+        .map(file => root + file.replaceAll('\\', '/'));
 });
 const swift = files.filter(path => path.endsWith('.swift'));
 const all = swift.map(read).join('\n');
@@ -261,4 +262,188 @@ test('frozen Hub accepts all ten P1 examples and keeps edit/void/resolve idempot
     assert.throws(() => validateEvent({...merged, parents:['edit']}));
     assert.throws(() => validateEvent({...merged, business_date:'2026-12-27'}));
     assert.throws(() => validateEvent({...merged, payload:{note:'x'.repeat(16384)}}));
+});
+
+const day = '2026-12-28';
+const account = (id, initial_cents, currency = 'CNY') => ({
+    id, name:id, kind:'cash', currency, initial_cents, icon_key:'wallet', color_hex:'#000000',
+    film_peeled:false, archived:false, sort_order:0
+});
+const entry = (id, type, amount, target, extra = {}) => ({
+    id, type, amount_cents:amount, currency:'CNY', fx_rate_micros:1000000, base_cents:amount,
+    account_id:'a', ...(target ? {target_account_id:target} : {}), business_date:day,
+    category:'', merchant:'', note:'', source:'manual', voided:false, ...extra
+});
+const rule = {id:'r', direction:'expense', title:'test', amount_cents:100, currency:'CNY',
+    account_id:'a', category:'', merchant:'', cadence:'everyNDays', interval_days:3,
+    next_due_date:'2026-12-01', paused:false, remind_days_before:1};
+const tables = {accounts:'account', ledger_entries:'entry', recurring_rules:'recurring', fx_rates:'fx'};
+function stream() {
+    const events = [];
+    const versions = new Map();
+    function add(table, payload) {
+        const prefix = tables[table];
+        const entity_id = prefix + ':' + (payload.id ?? payload.currency);
+        const event_id = 'm' + (events.length + 1);
+        const kind = payload.voided ? 'record.void' : 'ledger.' + prefix;
+        const parent = versions.get(entity_id);
+        events.push({event_id, origin_id:'phone', origin_seq:events.length + 1, entity_id,
+            parents:parent ? [parent] : [], kind, occurred_at:day + 'T00:00:00Z', timezone:'UTC', payload});
+        versions.set(entity_id, event_id);
+    }
+    return {add, events};
+}
+function migrated() {
+    const db = fixture();
+    db.exec('PRAGMA foreign_keys=ON');
+    db.exec(sql('CREATE TABLE accounts'));
+    return db;
+}
+function projectEvent(db, event) {
+    const {event_id, origin_id, origin_seq, entity_id, parents, kind, occurred_at, timezone, payload} = event;
+    const [prefix, id] = entity_id.split(':');
+    const table = Object.keys(tables).find(t => tables[t] === prefix);
+    const body = JSON.stringify(payload);
+    db.prepare(sql('INSERT INTO events')).run(event_id, origin_id, origin_seq, entity_id,
+        JSON.stringify(parents), kind, occurred_at, timezone, body);
+    db.prepare('DELETE FROM ' + table + ' WHERE id=?').run(id);
+    db.prepare('INSERT INTO ' + table + '(id,event_id,body) VALUES (?,?,?)').run(id, event_id, body);
+    db.prepare('UPDATE sync_cursors SET received_seq=? WHERE origin_id=?').run(origin_seq,origin_id);
+}
+
+test('recursive app discovery includes the pure core and populated v2 survives actual v3 DDL', () => {
+    const core = swift.filter(p => /^src\/app\/(Domain|Ledger)\//.test(p));
+    assert(core.length >= 3);
+    assert(!core.map(read).join('\n').match(/import (UIKit|SwiftUI|GRDB)|\b(Double|Float)\b/));
+    assert(store.includes('registerMigration("v3_ledger_core")'));
+    const db = fixture();
+    db.exec("INSERT INTO meta VALUES('origin_id','phone'); INSERT INTO captures VALUES('pending',X'0102'),('done',NULL)");
+    for (const [id, origin, seq] of [['p','phone',1],['q','phone',2],['h','hub',1]]) {
+        db.prepare(sql('INSERT INTO events')).run(id,origin,seq,id,'[]','expense',day+'T12:00:00Z','UTC','{"amount_cents":123}');
+    }
+    const snapshot = () => ['meta','events','sync_cursors','captures'].map(t => db.prepare('SELECT * FROM '+t).all());
+    const before = snapshot();
+    db.exec('BEGIN;' + sql('CREATE TABLE accounts') + 'COMMIT;');
+    assert.deepEqual(snapshot(),before);
+    assert.equal(db.prepare(sql('WITH visible')).all({'?1':null}).length,3);
+    for (const table of Object.keys(tables)) assert.equal(db.prepare('SELECT count(*) n FROM '+table).get().n,0);
+    assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+    db.close();
+});
+
+function ledgerExamples() {
+    const {add, events} = stream();
+    add('accounts', account('a',10000));
+    add('accounts', account('b',-2000));
+    add('accounts', account('usd',50,'USD'));
+    add('ledger_entries', entry('i','income',3000));
+    add('ledger_entries', entry('e','expense',125));
+    add('ledger_entries', entry('t','transfer',800,'b'));
+    add('ledger_entries', entry('p','repayment',500,'b'));
+    add('ledger_entries', entry('x','transfer',720,'usd',{target_cents:100,target_rate_micros:7200000}));
+    add('ledger_entries', entry('v','expense',933));
+    add('ledger_entries', entry('v','expense',933,null,{voided:true,voided_kind:'ledger.entry'}));
+    add('recurring_rules',rule);
+    add('recurring_rules',{...rule, paused:true, paused_since:'2026-12-01'});
+    add('recurring_rules',{...rule, next_due_date:'2026-12-10'});
+    add('fx_rates',{currency:'USD',rate_to_cny_micros:7200000,updated_at:day+'T00:00:00Z',source:'test'});
+    return events;
+}
+
+test('SQLite legs conserve internal cash, isolate repayments, preserve FX and roll back bad writes', () => {
+    const db = migrated();
+    const events = ledgerExamples();
+    for (const e of events) projectEvent(db,e);
+    const balances = () => db.prepare(`SELECT a.id,initial_cents+coalesce(sum(delta_cents),0) balance
+        FROM accounts a LEFT JOIN ledger_flows f ON f.account_id=a.id GROUP BY a.id ORDER BY a.id`)
+        .all().map(r => [r.id,r.balance]);
+    assert.deepEqual(balances(),[['a',10855],['b',-700],['usd',150]]);
+    assert.deepEqual(db.prepare("SELECT sum(delta_cents) s FROM ledger_flows WHERE id IN ('t','p') GROUP BY id")
+        .all().map(r => r.s),[0,0]);
+    assert.deepEqual({...db.prepare('SELECT * FROM ledger_daily').get()},
+        {business_date:day,count:2,income_cents:3000,expense_cents:125});
+    assert.equal(db.prepare("SELECT * FROM ledger_daily WHERE business_date='2026-12-27'").get(),undefined);
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+    const original = balances();
+    for (const bad of [entry('t','transfer',1),entry('t','transfer',1,'a'),entry('t','expense',1,'b'),
+        entry('t','income',-1),entry('t','income',0.5),entry('t','expense',1,null,{currency:'BAD'})]) {
+        db.exec('BEGIN');
+        assert.throws(() => projectEvent(db,{...events[5],event_id:'bad',origin_seq:15,payload:bad}),/constraint/i);
+        db.exec('ROLLBACK');
+        assert.deepEqual(balances(),original);
+        assert.equal(db.prepare("SELECT received_seq FROM sync_cursors WHERE origin_id='phone'").get().received_seq,14);
+        assert.equal(db.prepare("SELECT * FROM events WHERE event_id='bad'").get(),undefined);
+    }
+    db.close();
+});
+
+test('SQLite accepts all ten quotes, fixed-point reference rounds half up and rejects corrupt rates', () => {
+    const db = migrated();
+    const {add,events} = stream();
+    const codes = ['CNY','USD','JPY','HKD','EUR','GBP','TWD','CAD','KRW','MYR'];
+    const rates = [1000000,7200000,47000,920000,7600000,9100000,220000,5100000,5000,1600000];
+    codes.forEach((currency,i) => add('fx_rates',{currency,rate_to_cny_micros:rates[i],source:'test',updated_at:day+'T00:00:00Z'}));
+    for (const event of events) projectEvent(db,event);
+    const converted = db.prepare('SELECT rate_to_cny_micros FROM fx_rates ORDER BY rowid').all()
+        .map(r => Number((101n*BigInt(r.rate_to_cny_micros)+500000n)/1000000n));
+    assert.deepEqual(converted,[101,727,5,93,768,919,22,515,1,162]);
+    assert.throws(() => db.exec("UPDATE fx_rates SET body=json_set(body,'$.rate_to_cny_micros',0)"),/constraint/i);
+    db.close();
+});
+
+test('persisted three-day pause/resume and 30/90 closing balances against SQLite calendar reference', () => {
+    const db = migrated();
+    const events = ledgerExamples();
+    const curve = db.prepare(`WITH RECURSIVE days(i,d) AS (
+        SELECT 0,'2026-12-01' UNION ALL SELECT i+1,date(d,'+1 day') FROM days WHERE i+1<?
+    ) SELECT d,10000+sum(CASE WHEN paused=0 AND d>=next_due_date AND
+        (julianday(d)-julianday(next_due_date))%interval_days=0 THEN
+        CASE WHEN direction='income' THEN amount_cents ELSE -amount_cents END ELSE 0 END)
+        OVER (ORDER BY d) balance FROM days CROSS JOIN recurring_rules ORDER BY d`);
+    for (const e of events.slice(0,12)) projectEvent(db,e);
+    assert(curve.all(30).every(r => r.balance===10000));
+    projectEvent(db,events[12]);
+    const short = curve.all(30), long = curve.all(90);
+    assert.deepEqual(short,long.slice(0,30));
+    assert.equal(long.length,90);
+    assert.deepEqual([short[8],short[9],short[11],short[12],long.at(-1)].map(r=>r.balance),
+        [10000,9900,9900,9800,7300]);
+    assert.throws(() => db.exec("UPDATE recurring_rules SET body=json_set(body,'$.interval_days',0)"),/constraint/i);
+    assert.throws(() => db.exec("UPDATE recurring_rules SET body=json_set(body,'$.paused',1)"),/constraint/i);
+    db.close();
+});
+
+test('frozen sync-v1 ledger replay, exact nine fields, edits, void, invalid parent and unsafe amount', async t => {
+    const hubURL = new URL('../../hub/src/',import.meta.url);
+    if (!existsSync(new URL('sync.mjs',hubURL))) return t.skip('sibling Hub unavailable');
+    const {sync,validateEvent} = await import(new URL('sync.mjs',hubURL));
+    const {Store} = await import(new URL('store.mjs',hubURL));
+    const streams = [ledgerExamples()];
+    if (process.platform === 'darwin') {
+        const {execFileSync} = await import('node:child_process');
+        const {fileURLToPath} = await import('node:url');
+        const executable = fileURLToPath(new URL('../build/preflight/journal-checks',import.meta.url));
+        execFileSync('bash',['scripts/apple-check.sh'],{cwd:fileURLToPath(new URL('../',import.meta.url))});
+        streams.push(JSON.parse(execFileSync(executable,['--ledger-events'],{encoding:'utf8'})));
+    }
+    for (const events of streams) {
+        const db = new Store(':memory:');
+        const local = migrated();
+        t.after(() => { db.db.close(); local.close(); });
+        const send = batch => sync(db,{version:1,replica:'phone',have:{},events:batch});
+        for (const event of events) {
+            assert.equal(Object.keys(event).length,9);
+            validateEvent(event);
+            projectEvent(local,event);
+        }
+        assert.deepEqual(send(events).response.events,events);
+        assert.equal(send(events).changed,false);
+        for (const e of events) if (e.parents.length) assert.equal(db.projection(e.entity_id).conflict,false);
+        const first = events[0];
+        assert.throws(() => validateEvent({...first,extra:1}));
+        assert.throws(() => validateEvent({...first,payload:{amount_cents:2**53}}));
+        assert.throws(() => send([{...first,event_id:'bad',origin_seq:events.length+1,parents:[events[1].event_id]}]));
+        assert.throws(() => send([{...first,payload:{}}]));
+        assert.deepEqual(send([]).response.events,events);
+    }
 });

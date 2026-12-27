@@ -111,6 +111,107 @@ public final class ProbeStore: @unchecked Sendable {
         migrator.registerMigration("v2_local_captures") { db in
             try db.execute(sql: "CREATE TABLE captures(fingerprint TEXT PRIMARY KEY, draft BLOB)")
         }
+        migrator.registerMigration("v3_ledger_core") { db in
+            // Generated columns keep the queryable projection and its immutable payload together.
+            try db.execute(sql: """
+                CREATE TABLE accounts (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    event_id TEXT UNIQUE NOT NULL REFERENCES events(event_id),
+                    body TEXT NOT NULL CHECK(json_valid(body)),
+                    custom_photo_path TEXT,
+                    name TEXT GENERATED ALWAYS AS (json_extract(body,'$.name')) NOT NULL,
+                    kind TEXT GENERATED ALWAYS AS (json_extract(body,'$.kind')) NOT NULL,
+                    currency TEXT GENERATED ALWAYS AS (json_extract(body,'$.currency')) NOT NULL,
+                    initial_cents INTEGER GENERATED ALWAYS AS (json_extract(body,'$.initial_cents')) NOT NULL CHECK(initial_cents IS NULL OR typeof(initial_cents)='integer'),
+                    icon_key TEXT GENERATED ALWAYS AS (json_extract(body,'$.icon_key')) NOT NULL,
+                    color_hex TEXT GENERATED ALWAYS AS (json_extract(body,'$.color_hex')) NOT NULL,
+                    film_peeled INTEGER GENERATED ALWAYS AS (json_extract(body,'$.film_peeled')) NOT NULL CHECK(film_peeled IS NULL OR typeof(film_peeled)='integer'),
+                    archived INTEGER GENERATED ALWAYS AS (json_extract(body,'$.archived')) NOT NULL CHECK(archived IS NULL OR typeof(archived)='integer'),
+                    sort_order INTEGER GENERATED ALWAYS AS (json_extract(body,'$.sort_order')) NOT NULL CHECK(sort_order IS NULL OR typeof(sort_order)='integer'),
+                    CHECK(currency IN ('CNY','USD','JPY','HKD','EUR','GBP','TWD','CAD','KRW','MYR'))
+                );
+                CREATE TABLE ledger_entries (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    event_id TEXT UNIQUE NOT NULL REFERENCES events(event_id),
+                    body TEXT NOT NULL CHECK(json_valid(body)),
+                    type TEXT GENERATED ALWAYS AS (json_extract(body,'$.type')) NOT NULL,
+                    amount_cents INTEGER GENERATED ALWAYS AS (json_extract(body,'$.amount_cents')) NOT NULL CHECK(amount_cents IS NULL OR typeof(amount_cents)='integer'),
+                    currency TEXT GENERATED ALWAYS AS (json_extract(body,'$.currency')) NOT NULL,
+                    fx_rate_micros INTEGER GENERATED ALWAYS AS (json_extract(body,'$.fx_rate_micros')) NOT NULL CHECK(fx_rate_micros IS NULL OR typeof(fx_rate_micros)='integer'),
+                    base_cents INTEGER GENERATED ALWAYS AS (json_extract(body,'$.base_cents')) NOT NULL CHECK(base_cents IS NULL OR typeof(base_cents)='integer'),
+                    account_id TEXT GENERATED ALWAYS AS (json_extract(body,'$.account_id')) NOT NULL,
+                    target_account_id TEXT GENERATED ALWAYS AS (json_extract(body,'$.target_account_id')),
+                    target_cents INTEGER GENERATED ALWAYS AS (json_extract(body,'$.target_cents')) CHECK(target_cents IS NULL OR typeof(target_cents)='integer'),
+                    target_rate_micros INTEGER GENERATED ALWAYS AS (json_extract(body,'$.target_rate_micros')) CHECK(target_rate_micros IS NULL OR typeof(target_rate_micros)='integer'),
+                    category TEXT GENERATED ALWAYS AS (json_extract(body,'$.category')) NOT NULL,
+                    merchant TEXT GENERATED ALWAYS AS (json_extract(body,'$.merchant')) NOT NULL,
+                    brand_key TEXT GENERATED ALWAYS AS (json_extract(body,'$.brand_key')),
+                    note TEXT GENERATED ALWAYS AS (json_extract(body,'$.note')) NOT NULL,
+                    business_date TEXT GENERATED ALWAYS AS (json_extract(body,'$.business_date')) NOT NULL,
+                    recurring_rule_id TEXT GENERATED ALWAYS AS (json_extract(body,'$.recurring_rule_id')),
+                    source TEXT GENERATED ALWAYS AS (json_extract(body,'$.source')) NOT NULL,
+                    voided INTEGER GENERATED ALWAYS AS (json_extract(body,'$.voided')) NOT NULL CHECK(voided IS NULL OR typeof(voided)='integer'),
+                    CHECK(type IN ('income','expense','transfer','repayment') AND amount_cents>0 AND fx_rate_micros>0 AND base_cents>=0),
+                    CHECK((type IN ('transfer','repayment')) = (target_account_id IS NOT NULL)),
+                    CHECK(target_account_id IS NULL OR target_account_id<>account_id),
+                    CHECK((target_cents IS NULL) = (target_rate_micros IS NULL)),
+                    CHECK(target_cents IS NULL OR (target_account_id IS NOT NULL AND target_cents>0 AND target_rate_micros>0)),
+                    CHECK(currency IN ('CNY','USD','JPY','HKD','EUR','GBP','TWD','CAD','KRW','MYR'))
+                );
+                CREATE TABLE recurring_rules (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    event_id TEXT UNIQUE NOT NULL REFERENCES events(event_id),
+                    body TEXT NOT NULL CHECK(json_valid(body)),
+                    direction TEXT GENERATED ALWAYS AS (json_extract(body,'$.direction')) NOT NULL,
+                    title TEXT GENERATED ALWAYS AS (json_extract(body,'$.title')) NOT NULL,
+                    amount_cents INTEGER GENERATED ALWAYS AS (json_extract(body,'$.amount_cents')) NOT NULL CHECK(amount_cents IS NULL OR typeof(amount_cents)='integer'),
+                    currency TEXT GENERATED ALWAYS AS (json_extract(body,'$.currency')) NOT NULL,
+                    account_id TEXT GENERATED ALWAYS AS (json_extract(body,'$.account_id')) NOT NULL,
+                    category TEXT GENERATED ALWAYS AS (json_extract(body,'$.category')) NOT NULL,
+                    merchant TEXT GENERATED ALWAYS AS (json_extract(body,'$.merchant')) NOT NULL,
+                    brand_key TEXT GENERATED ALWAYS AS (json_extract(body,'$.brand_key')),
+                    cadence TEXT GENERATED ALWAYS AS (json_extract(body,'$.cadence')) NOT NULL,
+                    interval_days INTEGER GENERATED ALWAYS AS (json_extract(body,'$.interval_days')) CHECK(interval_days IS NULL OR typeof(interval_days)='integer'),
+                    next_due_date TEXT GENERATED ALWAYS AS (json_extract(body,'$.next_due_date')) NOT NULL,
+                    anchor_day INTEGER GENERATED ALWAYS AS (json_extract(body,'$.anchor_day')) CHECK(anchor_day IS NULL OR typeof(anchor_day)='integer'),
+                    paused INTEGER GENERATED ALWAYS AS (json_extract(body,'$.paused')) NOT NULL CHECK(paused IS NULL OR typeof(paused)='integer'),
+                    paused_since TEXT GENERATED ALWAYS AS (json_extract(body,'$.paused_since')),
+                    remind_days_before INTEGER GENERATED ALWAYS AS (json_extract(body,'$.remind_days_before')) NOT NULL CHECK(remind_days_before IS NULL OR typeof(remind_days_before)='integer'),
+                    CHECK(direction IN ('income','expense') AND amount_cents>0),
+                    CHECK(cadence IN ('weekly','monthly','yearly') OR (cadence='everyNDays' AND interval_days IS NOT NULL AND interval_days>0)),
+                    CHECK(paused = (paused_since IS NOT NULL)),
+                    CHECK(currency IN ('CNY','USD','JPY','HKD','EUR','GBP','TWD','CAD','KRW','MYR'))
+                );
+                CREATE TABLE fx_rates (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    event_id TEXT UNIQUE NOT NULL REFERENCES events(event_id),
+                    body TEXT NOT NULL CHECK(json_valid(body)),
+                    currency TEXT GENERATED ALWAYS AS (json_extract(body,'$.currency')) NOT NULL,
+                    rate_to_cny_micros INTEGER GENERATED ALWAYS AS (json_extract(body,'$.rate_to_cny_micros')) NOT NULL CHECK(rate_to_cny_micros IS NULL OR typeof(rate_to_cny_micros)='integer'),
+                    updated_at TEXT GENERATED ALWAYS AS (json_extract(body,'$.updated_at')) NOT NULL,
+                    source TEXT GENERATED ALWAYS AS (json_extract(body,'$.source')) NOT NULL,
+                    CHECK(id=currency AND rate_to_cny_micros>0 AND (currency<>'CNY' OR rate_to_cny_micros=1000000)),
+                    CHECK(currency IN ('CNY','USD','JPY','HKD','EUR','GBP','TWD','CAD','KRW','MYR'))
+                );
+                CREATE INDEX ledger_by_date ON ledger_entries(business_date DESC);
+                CREATE INDEX ledger_by_account ON ledger_entries(account_id, business_date);
+                CREATE INDEX ledger_occurrence ON ledger_entries(recurring_rule_id,business_date)
+                    WHERE recurring_rule_id IS NOT NULL AND voided=0;
+                CREATE VIEW ledger_flows AS
+                    SELECT id, account_id, CASE WHEN type='income' THEN amount_cents ELSE -amount_cents END AS delta_cents
+                    FROM ledger_entries WHERE voided=0
+                    UNION ALL
+                    SELECT id, target_account_id, coalesce(target_cents,amount_cents)
+                    FROM ledger_entries WHERE voided=0 AND type IN ('transfer','repayment');
+                CREATE VIEW ledger_daily AS
+                    SELECT business_date, count(*) AS count,
+                           sum(CASE WHEN type='income' THEN base_cents ELSE 0 END) AS income_cents,
+                           sum(CASE WHEN type='expense' THEN base_cents ELSE 0 END) AS expense_cents
+                    FROM ledger_entries WHERE voided=0 AND type IN ('income','expense') GROUP BY business_date;
+                """)
+            let entities = try String.fetchAll(db, sql: "SELECT DISTINCT entity_id FROM events WHERE kind LIKE 'ledger.%'")
+            for entity in entities { try Self.refreshLedger(db, entity: entity) }
+        }
         try migrator.migrate(pool)
     }
 
@@ -139,7 +240,8 @@ public final class ProbeStore: @unchecked Sendable {
         timezone: String = TimeZone.current.identifier,
         payload: [String: JSONValue],
         explicitEventId: String? = nil,
-        capture: CaptureDraft? = nil
+        capture: CaptureDraft? = nil,
+        ledgerChange: LedgerChange? = nil
     ) throws -> SyncEvent {
         let parentsJSON = try Self.encodeJSON(parents)
         let payloadJSON = try Self.encodeJSON(payload)
@@ -162,6 +264,16 @@ public final class ProbeStore: @unchecked Sendable {
 
             let heads = try Self.heads(db, entity: entityId)
             guard heads.map(\.eventId).sorted() == parents.sorted() else { throw JournalError.stale }
+            if let ledgerChange {
+                try ledgerChange.validate(in: Self.snapshot(db))
+                if case .account(let a) = ledgerChange {
+                    let key = "photo:" + a.id
+                    try db.execute(sql: "DELETE FROM meta WHERE key=?", arguments: [key])
+                    if let path = a.customPhotoPath {
+                        try db.execute(sql: "INSERT INTO meta(key,value) VALUES (?,?)", arguments: [key, path])
+                    }
+                }
+            }
             if let capture {
                 if capture.needsReview {
                     try db.execute(sql: """
@@ -209,6 +321,7 @@ public final class ProbeStore: @unchecked Sendable {
                 payload: payload
             )
             try inserted.validateWire()
+            try Self.refreshLedger(db, entity: entityId)
             return inserted
         }
     }
@@ -274,6 +387,7 @@ public final class ProbeStore: @unchecked Sendable {
             }
 
             // Recompute strictly contiguous watermarks for each touched origin.
+            var changedEntities = Set<String>()
             for origin in touchedOrigins {
                 var cursor = try Int64.fetchOne(
                     db,
@@ -281,6 +395,7 @@ public final class ProbeStore: @unchecked Sendable {
                     arguments: [origin]
                 ) ?? 0
 
+                let previous = cursor
                 let seqs = try Int64.fetchAll(
                     db,
                     sql: "SELECT origin_seq FROM events WHERE origin_id = ? AND origin_seq > ? ORDER BY origin_seq ASC",
@@ -293,6 +408,9 @@ public final class ProbeStore: @unchecked Sendable {
                         break
                     }
                 }
+                changedEntities.formUnion(try String.fetchAll(db, sql: """
+                    SELECT DISTINCT entity_id FROM events WHERE origin_id=? AND origin_seq>? AND origin_seq<=?
+                    """, arguments: [origin, previous, cursor]))
                 try db.execute(
                     sql: """
                         INSERT INTO sync_cursors(origin_id, received_seq) VALUES (?, ?)
@@ -301,6 +419,7 @@ public final class ProbeStore: @unchecked Sendable {
                     arguments: [origin, cursor]
                 )
             }
+            for entity in changedEntities.sorted() { try Self.refreshLedger(db, entity: entity) }
             return addedIds.count
         }
     }
@@ -572,5 +691,80 @@ public final class ProbeStore: @unchecked Sendable {
             timezone: row["timezone"],
             payload: payload
         )
+    }
+}
+
+extension ProbeStore: LedgerRepository {
+    @discardableResult
+    func save(_ change: LedgerChange, replacing version: String? = nil) throws -> String {
+        let event = try appendLocalEvent(kind: change.kind, entityId: change.entityId,
+                                         parents: version.map { [$0] } ?? [], timezone: "UTC",
+                                         payload: change.payload(), ledgerChange: change)
+        return event.eventId
+    }
+
+    func ledgerSnapshot() throws -> LedgerSnapshot {
+        try dbPool.read { db in try Self.snapshot(db) }
+    }
+
+    // Never choose a winner by timestamp. The original heads remain available to Journal.resolve.
+    private static func refreshLedger(_ db: Database, entity: String) throws {
+        guard let colon = entity.firstIndex(of: ":") else { return }
+        let id = String(entity[entity.index(after: colon)...])
+        let table: String
+        switch entity[..<colon] {
+        case "account": table = "accounts"
+        case "entry": table = "ledger_entries"
+        case "recurring": table = "recurring_rules"
+        case "fx": table = "fx_rates"
+        default: return
+        }
+        try db.execute(sql: "DELETE FROM \(table) WHERE id=?", arguments: [id])
+        let active = try heads(db, entity: entity)
+        guard active.count == 1, let event = active.first,
+              event.effectiveKind.hasPrefix("ledger.") ||
+              (event.effectiveKind == "record.void" && event.payload["voided_kind"]?.stringValue == "ledger.entry")
+        else { return }
+        let change = try LedgerChange.decode(kind: event.effectiveKind, payload: event.payload)
+        guard change.entityId == entity, SyncEvent.validID(id) else { throw LedgerError.invalid }
+        let body = try encodeJSON(change.payload())
+        try db.execute(sql: "INSERT INTO \(table)(id,event_id,body) VALUES (?,?,?)",
+                       arguments: [id, event.eventId, body])
+        if table == "accounts" {
+            try db.execute(sql: """
+                UPDATE accounts SET custom_photo_path=(SELECT value FROM meta WHERE key='photo:' || accounts.id)
+                WHERE id=?
+                """, arguments: [id])
+        }
+    }
+
+    private static func snapshot(_ db: Database) throws -> LedgerSnapshot {
+        var book = LedgerSnapshot()
+        let rows = try Row.fetchAll(db, sql: """
+            SELECT 'ledger.account' AS kind,event_id,body,custom_photo_path FROM accounts
+            UNION ALL SELECT CASE WHEN voided THEN 'record.void' ELSE 'ledger.entry' END,event_id,body,NULL FROM ledger_entries
+            UNION ALL SELECT 'ledger.recurring',event_id,body,NULL FROM recurring_rules
+            UNION ALL SELECT 'ledger.fx',event_id,body,NULL FROM fx_rates
+            """)
+        for row in rows {
+            let body: String = row["body"]
+            let payload = try JSONDecoder().decode([String: JSONValue].self, from: Data(body.utf8))
+            let change = try LedgerChange.decode(kind: row["kind"], payload: payload)
+            let version: String = row["event_id"]
+            book.versions[change.entityId] = version
+            switch change {
+            case .account(var a):
+                a.customPhotoPath = row["custom_photo_path"]
+                book.accounts.append(a)
+            case .entry(let e): book.entries.append(e)
+            case .recurring(let r): book.rules.append(r)
+            case .rate(let f): book.rates.append(f)
+            }
+        }
+        book.accounts.sort { ($0.sortOrder, $0.id) < ($1.sortOrder, $1.id) }
+        book.entries.sort { ($0.businessDate, $0.id) > ($1.businessDate, $1.id) }
+        book.rules.sort { ($0.nextDueDate, $0.id) < ($1.nextDueDate, $1.id) }
+        book.rates.sort { $0.id < $1.id }
+        return book
     }
 }

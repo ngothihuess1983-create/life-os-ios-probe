@@ -4,6 +4,8 @@ import Foundation
 @main
 enum JournalChecks {
     static func main() throws {
+        try ledger()
+        if CommandLine.arguments.contains("--ledger-events") { return }
         let key = "2026-12-27"
         func event(_ id: String, _ kind: String, _ values: [String: JSONValue],
                    entity: String? = nil, parents: [String] = []) -> SyncEvent {
@@ -55,5 +57,152 @@ enum JournalChecks {
         precondition(scan("¥10 ¥12", .expense).needsReview)
         precondition(scan("没有金额", .expense).needsReview)
         print("Journal, day and OCR classification checks passed")
+    }
+}
+
+extension JournalChecks {
+    static func ledger() throws {
+        func reject<T>(_ body: () throws -> T) {
+            do { _ = try body(); preconditionFailure("Invalid ledger input accepted") }
+            catch {}
+        }
+        var book = LedgerFixtures.sample
+        let values = try LedgerEngine.balances(book)
+        precondition(values == ["wx": 104350, "bank": 1005000, "card": -30000, "usd": 5400])
+        let totals = try LedgerEngine.totals(book.entries)
+        precondition(totals == LedgerTotals(incomeCents: 720000, expenseCents: 1650, count: 2))
+        precondition(LedgerEngine.spending(book.entries).map(\.id) == ["tea"])
+        let missing = try LedgerEngine.totals(Array(book.entries.suffix(2)))
+        precondition(missing == nil)
+        var broken = book.entries[2]
+        broken.targetAccountId = broken.accountId
+        reject { try LedgerChange.entry(broken).validate(in: book) }
+        broken.targetAccountId = nil
+        reject { try LedgerChange.entry(broken).validate(in: book) }
+        broken = book.entries[0]
+        broken.baseCents += 1
+        reject { try LedgerChange.entry(broken).validate(in: book) }
+        reject { try LedgerEngine.convert(Int64.max, from: Int64.max) }
+        reject { try LedgerEngine.convert(1, from: 0) }
+        let wide = try LedgerEngine.convert(9_000_000_000_000_000, from: 1_000_000)
+        let rounded = try LedgerEngine.convert(1, from: 500000)
+        precondition(wide == 9_000_000_000_000_000 && rounded == 1)
+        let rates: [Int64] = [1000000,7200000,47000,920000,7600000,9100000,220000,5100000,5000,1600000]
+        precondition(CurrencyCode.allCases.count == rates.count)
+        for (code, rate) in zip(CurrencyCode.allCases, rates) {
+            let fx = FXRate(currency: code, rateToCnyMicros: rate, updatedAt: "2026-12-01T00:00:00Z", source: "test")
+            try LedgerChange.rate(fx).validate(in: book)
+            let cents = try LedgerEngine.convert(1000, from: rate)
+            precondition(cents == rate / 1000)
+        }
+        var cross = book.entries[2]
+        cross.id = "cross"
+        cross.amountCents = 7200
+        cross.targetAccountId = "usd"
+        cross = try LedgerEngine.priced(cross, in: book)
+        book.entries.append(cross)
+        book.rates = []
+        let after = try LedgerEngine.balances(book)
+        precondition(after["bank"] == 997800 && after["usd"] == 6400)
+        reject { try LedgerEngine.priced(cross, in: book) }
+        book.entries[0].voided = true
+        let voided = try LedgerEngine.balances(book)
+        precondition(voided["wx"] == 106000)
+
+        book = LedgerFixtures.sample
+        let month = try LedgerEngine.remainingExpenses(book, from: "2026-12-28")
+        precondition(month.map(\.date) == ["2026-12-31"])
+        let short = try LedgerEngine.projection(book, from: "2026-12-28", days: 30)
+        let long = try LedgerEngine.projection(book, from: "2026-12-28", days: 90)
+        precondition(short.count == 30 && long.count == 90 && short[2].balances == values)
+        precondition(short[3].balances["bank"] == 825000 && short[28].balances["bank"] == 1545000)
+        precondition(short.map(\.balances) == long.prefix(30).map(\.balances))
+        var r = book.rules[0]
+        func dates(_ rule: RecurringRule, _ start: String, _ end: String) throws -> [String] {
+            var input = book
+            input.rules = [rule]
+            return try LedgerEngine.due(input, from: start, through: end).map(\.date)
+        }
+        r.nextDueDate = "2024-01-31"
+        let leap = try dates(r, "2024-01-31", "2024-03-31")
+        precondition(leap == ["2024-01-31", "2024-02-29", "2024-03-31"])
+        r = try LedgerEngine.setPaused(true, on: "2024-01-31", rule: r)
+        let empty = try dates(r, "2024-01-31", "2024-04-01")
+        precondition(empty.isEmpty)
+        r = try LedgerEngine.setPaused(false, on: "2024-02-29", rule: r)
+        let resumed = try dates(r, "2024-01-01", "2024-03-31")
+        precondition(resumed == ["2024-02-29", "2024-03-31"])
+        r.anchorDay = nil
+        r.cadence = .yearly
+        let annual = try dates(r, "2025-01-01", "2028-03-01")
+        precondition(annual == ["2025-02-28", "2026-02-28", "2027-02-28", "2028-02-29"])
+        r.cadence = .weekly
+        let weekly = try dates(r, "2024-03-01", "2024-03-14")
+        precondition(weekly == ["2024-03-07", "2024-03-14"])
+        r.cadence = .everyNDays(3)
+        r.nextDueDate = "2026-12-01"
+        let paused = try LedgerEngine.setPaused(true, on: "2026-12-01", rule: r)
+        r = try LedgerEngine.setPaused(false, on: "2026-12-09", rule: paused)
+        let interval = try dates(r, "2026-12-01", "2026-12-16")
+        precondition(interval == ["2026-12-10", "2026-12-13", "2026-12-16"])
+        book.entries[0].recurringRuleId = r.id
+        book.entries[0].accountId = r.accountId
+        book.entries[0].businessDate = "2026-12-10"
+        let once = try dates(r, "2026-12-10", "2026-12-13")
+        precondition(once == ["2026-12-13"])
+        var bad = r
+        bad.cadence = .everyNDays(0)
+        reject { try LedgerEngine.validate(bad) }
+        bad = r
+        bad.nextDueDate = "2026-02-29"
+        reject { try LedgerEngine.validate(bad) }
+
+        let sample = LedgerFixtures.sample
+        var local = sample.accounts[0]
+        local.customPhotoPath = "local-only.jpg"
+        let publicFields = try LedgerChange.account(local).payload()
+        precondition(publicFields["custom_photo_path"] == nil)
+        var overflowing = sample
+        overflowing.accounts[1].initialCents = Int64.max
+        reject { try LedgerEngine.balances(overflowing) }
+        var invalidRate = sample.rates[0]
+        invalidRate.currency = .CNY
+        reject { try LedgerChange.rate(invalidRate).validate(in: sample) }
+        var forged = cross
+        forged.targetCents = 1
+        reject { try LedgerChange.entry(forged).validate(in: sample) }
+        for cadence in [BillCadence.weekly, .monthly, .yearly, .everyNDays(1)] {
+            var recurring = sample.rules[0]
+            recurring.cadence = cadence
+            let change = LedgerChange.recurring(recurring)
+            let decoded = try LedgerChange.decode(kind: change.kind, payload: change.payload())
+            guard case .recurring(let copy) = decoded, copy == recurring else { preconditionFailure() }
+        }
+        var changes = sample.accounts.map(LedgerChange.account)
+        changes += sample.entries.map(LedgerChange.entry)
+        changes += sample.rates.map(LedgerChange.rate)
+        changes += sample.rules.map(LedgerChange.recurring)
+        changes += [.recurring(paused), .recurring(r), .entry(cross)]
+        var cancelled = cross
+        cancelled.voided = true
+        changes.append(.entry(cancelled))
+        var versions = [String: String]()
+        var events = [SyncEvent]()
+        for change in changes {
+            let payload = try change.payload()
+            let decoded = try LedgerChange.decode(kind: change.kind, payload: payload)
+            let roundTrip = try decoded.payload()
+            precondition(roundTrip == payload && decoded.entityId == change.entityId)
+            let seq = events.count + 1
+            let event = SyncEvent(eventId: "m\(seq)", originId: "phone", originSeq: Int64(seq),
+                                  entityId: change.entityId, parents: versions[change.entityId].map { [$0] } ?? [],
+                                  kind: change.kind, occurredAt: "2026-12-28T00:00:00Z", timezone: "UTC", payload: payload)
+            try event.validateWire()
+            versions[change.entityId] = event.eventId
+            events.append(event)
+        }
+        if CommandLine.arguments.contains("--ledger-events") {
+            print(String(decoding: try JSONEncoder().encode(events), as: UTF8.self))
+        }
     }
 }

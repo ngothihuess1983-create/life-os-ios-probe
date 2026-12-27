@@ -1,0 +1,110 @@
+import Foundation
+
+extension LedgerChange {
+    var kind: String {
+        switch self {
+        case .account: "ledger.account"
+        case .entry(let e): e.voided ? "record.void" : "ledger.entry"
+        case .recurring: "ledger.recurring"
+        case .rate: "ledger.fx"
+        }
+    }
+
+    func payload() throws -> [String: JSONValue] {
+        func fields<T: Encodable>(_ value: T) throws -> [String: JSONValue] {
+            let encoder = JSONEncoder()
+            encoder.keyEncodingStrategy = .convertToSnakeCase
+            return try JSONDecoder().decode([String: JSONValue].self, from: encoder.encode(value))
+        }
+        switch self {
+        case .account(var a):
+            a.customPhotoPath = nil
+            return try fields(a)
+        case .entry(let e):
+            var data = try fields(e)
+            if e.voided { data["voided_kind"] = .string("ledger.entry") }
+            return data
+        case .recurring(let r):
+            var data = try fields(r)
+            switch r.cadence {
+            case .everyNDays(let n):
+                data["cadence"] = .string("everyNDays")
+                data["interval_days"] = .int(Int64(n))
+            case .weekly: data["cadence"] = .string("weekly")
+            case .monthly: data["cadence"] = .string("monthly")
+            case .yearly: data["cadence"] = .string("yearly")
+            }
+            return data
+        case .rate(let f): return try fields(f)
+        }
+    }
+
+    static func decode(kind: String, payload: [String: JSONValue]) throws -> LedgerChange {
+        var data = payload
+        func read<T: Decodable>(_ type: T.Type) throws -> T {
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            return try decoder.decode(type, from: JSONEncoder().encode(data))
+        }
+        switch kind {
+        case "ledger.account":
+            data.removeValue(forKey: "custom_photo_path")
+            return .account(try read(LedgerAccount.self))
+        case "ledger.entry", "record.void":
+            let entry = try read(LedgerEntry.self)
+            guard entry.voided == (kind == "record.void") else { throw LedgerError.invalid }
+            return .entry(entry)
+        case "ledger.recurring":
+            guard let cadence = data["cadence"]?.stringValue else { throw LedgerError.invalid }
+            let args: [String: JSONValue] = cadence == "everyNDays" ? ["_0": data["interval_days"] ?? .null] : [:]
+            data["cadence"] = .object([cadence: .object(args)])
+            let rule = try read(RecurringRule.self)
+            try LedgerEngine.validate(rule)
+            return .recurring(rule)
+        case "ledger.fx": return .rate(try read(FXRate.self))
+        default: throw LedgerError.invalid
+        }
+    }
+
+    func validate(in book: LedgerSnapshot) throws {
+        var updated = book
+        switch self {
+        case .account(let a):
+            guard SyncEvent.validID(a.id), !a.name.isEmpty,
+                  !book.accounts.contains(where: { $0.id == a.id && $0.currency != a.currency })
+            else { throw LedgerError.invalid }
+            updated.accounts.removeAll { $0.id == a.id }
+            updated.accounts.append(a)
+        case .entry(let e):
+            guard SyncEvent.validID(e.id) else { throw LedgerError.invalid }
+            try LedgerEngine.validate(e, accounts: book.accounts)
+            if let old = book.entries.first(where: { $0.id == e.id }) {
+                guard !old.voided else { throw LedgerError.invalid }
+                if e.voided {
+                    var expected = old
+                    expected.voided = true
+                    guard expected == e else { throw LedgerError.invalid }
+                }
+            } else if e.voided { throw LedgerError.invalid }
+            updated.entries.removeAll { $0.id == e.id }
+            if !e.voided, let id = e.recurringRuleId {
+                guard book.rules.contains(where: {
+                    $0.id == id && $0.accountId == e.accountId && $0.direction.rawValue == e.type.rawValue
+                }), !updated.entries.contains(where: {
+                    !$0.voided && $0.recurringRuleId == id && $0.businessDate == e.businessDate
+                }) else { throw LedgerError.invalid }
+            }
+            updated.entries.append(e)
+        case .recurring(let r):
+            guard SyncEvent.validID(r.id),
+                  book.accounts.contains(where: { $0.id == r.accountId && $0.currency == r.currency })
+            else { throw LedgerError.invalid }
+            try LedgerEngine.validate(r)
+        case .rate(let f):
+            guard f.rateToCnyMicros > 0, f.currency != .CNY || f.rateToCnyMicros == LedgerEngine.scale,
+                  !f.source.isEmpty, SyncDateCodec.parseUTCISO8601(f.updatedAt) != nil else { throw LedgerError.invalid }
+        }
+        _ = try LedgerEngine.balances(updated)
+        _ = try LedgerEngine.totals(updated.entries)
+    }
+}
