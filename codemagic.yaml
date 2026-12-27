@@ -7,7 +7,7 @@ workflows:
       xcode: latest
       vars:
         MARKETING_VERSION: "0.2.0"
-        BUILD_NUMBER: "11"
+        BUILD_NUMBER: "12"
     cache:
       cache_paths:
         - $CM_BUILD_DIR/.spm
@@ -21,10 +21,29 @@ workflows:
       - name: Ensure Metal Toolchain (Xcode 26+)
         script: |
           set -euo pipefail
+          wait_metal() {
+            for _ in $(seq 1 15); do
+              if xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
+                return 0
+              fi
+              sleep 2
+            done
+            return 1
+          }
           if ! xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
+            xcodebuild -runFirstLaunch || true
             for attempt in 1 2 3; do
-              xcodebuild -downloadComponent MetalToolchain && break
-              echo "MetalToolchain download attempt $attempt failed, retrying..." >&2
+              xcodebuild -downloadComponent MetalToolchain || true
+              if wait_metal; then
+                break
+              fi
+              for dmg in /System/Library/AssetsV2/com_apple_MobileAsset_MetalToolchain/*.asset/AssetData/Restore/*.dmg; do
+                [ -f "$dmg" ] && hdiutil attach -nobrowse "$dmg" || true
+              done
+              if wait_metal; then
+                break
+              fi
+              echo "MetalToolchain not ready after attempt $attempt, retrying..." >&2
               sleep 3
             done
           fi
