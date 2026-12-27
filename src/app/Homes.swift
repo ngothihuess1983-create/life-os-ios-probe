@@ -2,56 +2,8 @@ import SwiftUI
 import PhotosUI
 
 struct StatusHome: View {
-    @EnvironmentObject private var model: LifeModel
-    @State private var date = Date()
-    @State private var fact: Fact = .sleep
-    private let choices: [Fact] = [.sleep, .activity, .mood, .smoke, .screen]
-
     var body: some View {
-        ScrollView {
-            VStack(spacing: 28) {
-                DateRuler(date: $date)
-                HStack(spacing: 0) {
-                    ForEach(choices) { item in
-                        Button {
-                            fact = item
-                        } label: {
-                            Image(systemName: item.icon)
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .background(item == fact ? Ink.seal.opacity(0.15) : .clear, in: Capsule())
-                                .foregroundStyle(item == fact ? Ink.seal : Color.primary)
-                        }
-                        .accessibilityLabel(item.title)
-                        .accessibilityAddTraits(item == fact ? .isSelected : [])
-                    }
-                }.padding(4).lens()
-                NavigationLink {
-                    Detail(fact: fact, date: date)
-                } label: {
-                    TicketFace(title: fact.title, icon: fact.icon,
-                               value: fact.display(model.journal.value(fact, day: Day.key(date))),
-                               foot: "明细与趋势", tint: Ink.blue)
-                }.buttonStyle(.plain)
-                Button {
-                    model.editor = EditorRoute(fact: fact, date: date)
-                } label: {
-                    Label("记录\(fact.title)", systemImage: "plus").padding(.horizontal, 12)
-                }.buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.large)
-                if fact == .screen { ScreenshotButton(fact: .screen, date: date) }
-            }
-            .frame(maxWidth: 460).padding(.horizontal, 26).padding(.vertical, 16)
-            .frame(maxWidth: .infinity)
-        }
-        .background(Desk())
-        .navigationTitle("状态")
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                NavigationLink { SettingsPage(hub: model.hub) } label: {
-                    Image(systemName: "gearshape").accessibilityLabel("设置")
-                }
-            }
-        }
-        .onChange(of: model.today) { old, _ in if Day.key(date) == old { date = Date() } }
+        StatusHomeView()
     }
 }
 
@@ -138,11 +90,25 @@ struct LedgerHome: View {
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showRecurring = true
-                } label: {
-                    Image(systemName: "calendar.badge.clock")
-                        .accessibilityLabel("周期账单")
+                HStack(spacing: 14) {
+                    NavigationLink {
+                        LedgerCalendarView()
+                    } label: {
+                        Image(systemName: "calendar")
+                            .accessibilityLabel("水池日历")
+                    }
+                    NavigationLink {
+                        MonthlyReportView()
+                    } label: {
+                        Image(systemName: "chart.pie")
+                            .accessibilityLabel("月报与支出去向")
+                    }
+                    Button {
+                        showRecurring = true
+                    } label: {
+                        Image(systemName: "calendar.badge.clock")
+                            .accessibilityLabel("周期账单")
+                    }
                 }
             }
         }
@@ -186,48 +152,7 @@ struct ScreenshotButton: View {
 }
 
 struct ArchiveHome: View {
-    @EnvironmentObject private var model: LifeModel
-    @State private var date = Date()
-
     var body: some View {
-        ScrollView {
-            VStack(spacing: 24) {
-                PoolCalendar(date: $date)
-                NavigationLink {
-                    Detail(fact: nil, date: date)
-                } label: {
-                    HStack {
-                        Text(Day.key(date)).monospacedDigit()
-                        Spacer()
-                        Label("当天记录", systemImage: "arrow.up.right")
-                    }.padding(.horizontal, 18).frame(minHeight: 52).lens()
-                }.buttonStyle(.plain)
-                NavigationLink {
-                    LibraryPage()
-                } label: {
-                    HStack {
-                        Label("档案与历史", systemImage: "books.vertical")
-                        Spacer()
-                        let n = model.journal.drafts.count + model.journal.conflicts.count
-                        if n > 0 { Text("\(n) 待核对").font(.caption) }
-                        Image(systemName: "chevron.right")
-                    }.padding(.horizontal, 14).frame(minHeight: 44)
-                }
-            }
-            .padding(20).frame(maxWidth: 480).frame(maxWidth: .infinity)
-        }
-        .background(Desk()).navigationTitle("存档")
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    ForEach([Fact.life, .milestone, .profile]) { fact in
-                        Button(fact.title, systemImage: fact.icon) {
-                            model.editor = EditorRoute(fact: fact, date: date)
-                        }
-                    }
-                } label: { Image(systemName: "plus").accessibilityLabel("新增档案") }
-            }
-        }
-        .onChange(of: model.today) { old, _ in if Day.key(date) == old { date = Date() } }
+        ArchiveView()
     }
 }

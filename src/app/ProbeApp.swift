@@ -34,6 +34,7 @@ final class LifeModel: ObservableObject {
     @Published var today = Day.key(Date())
     private var reloadTask: Task<Void, Never>?
     private var midnightTask: Task<Void, Never>?
+    private var lastAutoHealthPullAt: Date?
     private var reading = false
     private var syncPending = false
 
@@ -52,6 +53,7 @@ final class LifeModel: ObservableObject {
         if active {
             today = Day.key(Date())
             reload(sync: true)
+            Task { [weak self] in await self?.autoPullHealthIfNeeded(force: false) }
             midnightTask = Task { [weak self] in
                 while !Task.isCancelled {
                     let seconds = max(1, Day.nextMidnight(Date()).timeIntervalSinceNow + 0.1)
@@ -190,6 +192,48 @@ final class LifeModel: ObservableObject {
                 _ = try db.save(.account(acc), replacing: nil)
             }
         }
+    }
+
+    func quickAddSmoke(on date: Date) {
+        apply {
+            try db.record(.smoke, day: Day.key(date), fields: [
+                "count": .int(1), "source": .string("manual")
+            ])
+        }
+    }
+
+    func addLifeStamp(_ preset: LifeStampPreset, on date: Date) {
+        apply {
+            try db.record(.life, day: Day.key(date), fields: [
+                "note": .string(preset.title), "tag": .string(preset.key), "source": .string("stamp")
+            ])
+        }
+    }
+
+    func voidJournalEvent(_ event: SyncEvent) {
+        apply {
+            try db.record(.void, day: event.businessDate, fields: [
+                "voided_kind": .string(event.effectiveKind)
+            ], replacing: event)
+        }
+    }
+
+    func setQuickMood(_ score: Int, on date: Date, replacing existing: SyncEvent?) {
+        apply {
+            try db.record(.mood, day: Day.key(date), fields: [
+                "score": .number(score), "source": .string("manual")
+            ], replacing: existing)
+        }
+    }
+
+    func autoPullHealthIfNeeded(force: Bool = false) async {
+        #if LIFEOS_FULL_TARGET && canImport(HealthKit)
+        if !force, let last = lastAutoHealthPullAt, Date().timeIntervalSince(last) < 300 {
+            return
+        }
+        lastAutoHealthPullAt = Date()
+        _ = await health(authorize: false)
+        #endif
     }
 
     @discardableResult

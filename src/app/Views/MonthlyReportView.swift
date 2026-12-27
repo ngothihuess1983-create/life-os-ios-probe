@@ -1,0 +1,581 @@
+import SwiftUI
+
+enum DestinationDimension: String, CaseIterable, Identifiable {
+    case category = "按分类"
+    case merchant = "按商户"
+    var id: String { rawValue }
+}
+
+enum ReportTrendWindow: String, CaseIterable, Identifiable {
+    case month = "当月"
+    case week = "7 日"
+    case month30 = "30 日"
+    var id: String { rawValue }
+}
+
+struct DestinationBucket: Identifiable {
+    let key: String
+    let title: String
+    let brandKey: String?
+    let totalCents: Int64
+    let count: Int
+    let share: Double
+    let entries: [LedgerEntry]
+    var id: String { key }
+}
+
+/// Cungen 0.8.6.2-grade Monthly Report: 「支出去向」 (categories + merchants drill-down), honest gap-breaking trends,
+/// and isolated transfers/repayments strictly excluded from income/expense totals.
+struct MonthlyReportView: View {
+    @EnvironmentObject private var model: LifeModel
+    @Environment(\.colorScheme) private var scheme
+    @State private var anchorMonth = Date()
+    @State private var dimension: DestinationDimension = .category
+    @State private var trendWindow: ReportTrendWindow = .month
+    @State private var selectedDayIndex: Int? = nil
+
+    private var calendar: Calendar { Day.calendar() }
+    private var monthPrefix: String { LedgerFormat.monthPrefix(of: anchorMonth) }
+
+    private var monthEntries: [LedgerEntry] {
+        model.ledger.entries.filter { !$0.voided && $0.businessDate.hasPrefix(monthPrefix) }
+    }
+
+    private var monthTotals: LedgerTotals? {
+        try? LedgerEngine.totals(monthEntries)
+    }
+
+    private var monthExpenses: [LedgerEntry] {
+        LedgerEngine.spending(monthEntries)
+    }
+
+    private var internalMoves: [LedgerEntry] {
+        monthEntries.filter { $0.type == .transfer || $0.type == .repayment }
+    }
+
+    private var internalTotalCents: Int64? {
+        var acc: Int64 = 0
+        for e in internalMoves {
+            guard let next = LedgerFormat.safeAdd(acc, e.baseCents) else { return nil }
+            acc = next
+        }
+        return acc
+    }
+
+    private var monthDayCount: Int {
+        calendar.range(of: .day, in: .month, for: anchorMonth)?.count ?? 30
+    }
+
+    private var loggedExpenseDayCount: Int {
+        Set(monthExpenses.map(\.businessDate)).count
+    }
+
+    /// Daily average strictly across logged expense days — missing days never drag down the average.
+    private var loggedDailyAverageCents: Int64? {
+        guard loggedExpenseDayCount > 0, let total = monthTotals?.expenseCents, total > 0 else { return nil }
+        return total / Int64(loggedExpenseDayCount)
+    }
+
+    private var buckets: [DestinationBucket] {
+        let expenses = monthExpenses
+        guard !expenses.isEmpty else { return [] }
+        let grouped = Dictionary(grouping: expenses) { entry -> String in
+            switch dimension {
+            case .category:
+                return entry.category.isEmpty ? "未分类" : entry.category
+            case .merchant:
+                if !entry.merchant.isEmpty { return entry.merchant }
+                if !entry.category.isEmpty { return "\(entry.category)（未填商户）" }
+                return "未填商户"
+            }
+        }
+        let grandTotal = Double(max(1, monthTotals?.expenseCents ?? 1))
+        return grouped.compactMap { title, items -> DestinationBucket? in
+            var sum: Int64 = 0
+            for e in items {
+                guard let next = LedgerFormat.safeAdd(sum, e.baseCents) else { return nil }
+                sum = next
+            }
+            let brand = items.compactMap(\.brandKey).first ?? BrandCatalog.matchMerchant(title)?.key
+            return DestinationBucket(
+                key: "\(dimension.rawValue):\(title)",
+                title: title,
+                brandKey: brand,
+                totalCents: sum,
+                count: items.count,
+                share: Double(sum) / grandTotal,
+                entries: items.sorted { ($0.businessDate, $0.id) > ($1.businessDate, $1.id) }
+            )
+        }
+        .sorted { ($0.totalCents, $0.count, $0.title) > ($1.totalCents, $1.count, $1.title) }
+    }
+
+    private var trendDays: [String] {
+        switch trendWindow {
+        case .month:
+            guard let start = calendar.dateInterval(of: .month, for: anchorMonth)?.start else { return [] }
+            return (0..<monthDayCount).map { Day.key(Day.offset($0, from: start)) }
+        case .week:
+            return (-6...0).map { Day.key(Day.offset($0, from: Date())) }
+        case .month30:
+            return (-29...0).map { Day.key(Day.offset($0, from: Date())) }
+        }
+    }
+
+    private var trendValues: [Int64?] {
+        let grouped = Dictionary(grouping: LedgerEngine.spending(model.ledger.entries), by: \.businessDate)
+        return trendDays.map { key in
+            guard let items = grouped[key], !items.isEmpty else { return nil }
+            var sum: Int64 = 0
+            for e in items {
+                guard let next = LedgerFormat.safeAdd(sum, e.baseCents) else { return nil }
+                sum = next
+            }
+            return sum
+        }
+    }
+
+    private func shiftMonth(_ delta: Int) {
+        guard let next = calendar.date(byAdding: .month, value: delta, to: anchorMonth) else { return }
+        if delta > 0 && next > Date() {
+            anchorMonth = Date()
+        } else {
+            anchorMonth = next
+        }
+        selectedDayIndex = nil
+    }
+
+    var body: some View {
+        let accountById = Dictionary(uniqueKeysWithValues: model.ledger.accounts.map { ($0.id, $0) })
+        ScrollView {
+            VStack(spacing: 18) {
+                monthHeader
+                summaryTicket
+                trendSection
+                destinationsSection(accountById: accountById)
+                internalMovesSection(accountById: accountById)
+            }
+            .frame(maxWidth: 480)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
+            .frame(maxWidth: .infinity)
+        }
+        .background(Desk())
+        .navigationTitle("月报 · 支出去向")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var monthHeader: some View {
+        let isCurrentMonth = calendar.isDate(anchorMonth, equalTo: Date(), toGranularity: .month)
+        return HStack {
+            Button { shiftMonth(-1) } label: {
+                Image(systemName: "chevron.left").frame(width: 40, height: 40)
+            }
+            .accessibilityLabel("上个月")
+            Spacer()
+            Button { anchorMonth = Date(); selectedDayIndex = nil } label: {
+                Text(anchorMonth, format: .dateTime.year().month(.wide))
+                    .font(.title3.bold())
+            }
+            .buttonStyle(.plain)
+            Spacer()
+            Button { shiftMonth(1) } label: {
+                Image(systemName: "chevron.right").frame(width: 40, height: 40)
+            }
+            .disabled(isCurrentMonth)
+            .accessibilityLabel("下个月")
+        }
+        .padding(.horizontal, 8)
+        .lens()
+    }
+
+    private var summaryTicket: some View {
+        let unloggedDays = max(0, monthDayCount - loggedExpenseDayCount)
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("\(monthPrefix) 收支口径（人民币）")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("已剔除转账/还款")
+                    .font(.caption2.weight(.bold))
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(PaperPalette.blueInk.opacity(0.12), in: Capsule())
+                    .foregroundStyle(PaperPalette.blueInk)
+            }
+
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("本月支出").font(.caption).foregroundStyle(.secondary)
+                    Text(LedgerFormat.money(monthTotals?.expenseCents))
+                        .font(.system(size: 32, weight: .heavy, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(PaperPalette.vermilion)
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text("本月收入").font(.caption).foregroundStyle(.secondary)
+                    Text(LedgerFormat.money(monthTotals?.incomeCents))
+                        .font(.system(size: 22, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(PaperPalette.sageInk)
+                }
+            }
+
+            Divider().opacity(0.28)
+
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("本月结余").font(.caption2).foregroundStyle(.secondary)
+                    Text(LedgerFormat.money(monthTotals?.netCents, signed: true))
+                        .font(.subheadline.weight(.bold).monospacedDigit())
+                }
+                Spacer()
+                VStack(alignment: .center, spacing: 2) {
+                    Text("已记日均").font(.caption2).foregroundStyle(.secondary)
+                    Text(LedgerFormat.money(loggedDailyAverageCents))
+                        .font(.subheadline.weight(.bold).monospacedDigit())
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("有消费 / 空日").font(.caption2).foregroundStyle(.secondary)
+                    Text("\(loggedExpenseDayCount) 天 / \(unloggedDays) 天")
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                }
+            }
+        }
+        .padding(18)
+        .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(.white.opacity(scheme == .dark ? 0.08 : 0.72), lineWidth: 1))
+        .shadow(color: .black.opacity(scheme == .dark ? 0.28 : 0.06), radius: 10, y: 4)
+    }
+
+    private var trendSection: some View {
+        let days = trendDays
+        let vals = trendValues
+        let activeIdx = selectedDayIndex.flatMap { (0..<days.count).contains($0) ? $0 : nil }
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("消费趋势（空日断线）", systemImage: "chart.xyaxis.line")
+                    .font(.subheadline.weight(.bold))
+                Spacer()
+                Picker("窗口", selection: $trendWindow) {
+                    ForEach(ReportTrendWindow.allCases) { item in
+                        Text(item.rawValue).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 164)
+            }
+
+            if let idx = activeIdx {
+                HStack {
+                    Text(days[idx])
+                        .font(.caption.weight(.bold).monospacedDigit())
+                    Spacer()
+                    Text(vals[idx].map { LedgerFormat.money($0) } ?? "当日无支出记录")
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .foregroundStyle(vals[idx] != nil ? PaperPalette.vermilion : .secondary)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(PaperPalette.drawerSurface(scheme), in: RoundedRectangle(cornerRadius: 10))
+            } else {
+                Text("在曲线上滑动可查看任意单日支出，空白日诚实断线不补零。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            GeometryReader { geo in
+                LedgerHonestTrendCanvas(values: vals, selectedIndex: activeIdx)
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                let dx = abs(value.translation.width)
+                                let dy = abs(value.translation.height)
+                                guard (dx >= dy) || (dx < 6 && dy < 6), !days.isEmpty, geo.size.width > 0 else { return }
+                                let ratio = max(0, min(1, value.location.x / geo.size.width))
+                                selectedDayIndex = Int((ratio * CGFloat(days.count - 1)).rounded())
+                            }
+                    )
+            }
+            .frame(height: 132)
+
+            HStack {
+                Text(days.first.map(LedgerFormat.shortDateLabel) ?? "")
+                Spacer()
+                Text(days.last.map(LedgerFormat.shortDateLabel) ?? "")
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private func destinationsSection(accountById: [String: LedgerAccount]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("支出去向", systemImage: "chart.pie.fill")
+                    .font(.subheadline.weight(.bold))
+                Spacer()
+                Picker("维度", selection: $dimension) {
+                    ForEach(DestinationDimension.allCases) { d in
+                        Text(d.rawValue).tag(d)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 150)
+            }
+
+            if buckets.isEmpty {
+                Text("\(monthPrefix) 还没有支出记录")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 22)
+            } else {
+                VStack(spacing: 10) {
+                    ForEach(buckets) { bucket in
+                        NavigationLink {
+                            DestinationDrilldownView(
+                                monthPrefix: monthPrefix,
+                                dimension: dimension,
+                                bucketTitle: bucket.title
+                            )
+                        } label: {
+                            destinationRow(bucket)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .background(PaperPalette.drawerSurface(scheme), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+
+    private func destinationRow(_ bucket: DestinationBucket) -> some View {
+        let brand = BrandCatalog.find(key: bucket.brandKey)
+        let accent = brand.map { PaperPalette.color(hex: $0.colorHex) } ?? PaperPalette.vermilion
+        let pct = String(format: "%.1f%%", bucket.share * 100)
+        return VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(accent.opacity(0.15))
+                        .frame(width: 34, height: 34)
+                    Text(brand?.monogram ?? String(bucket.title.prefix(1)))
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(accent)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(bucket.title)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Text("\(bucket.count) 笔 · 占 \(pct)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Text(LedgerFormat.money(bucket.totalCents))
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.secondary.opacity(0.12))
+                    Capsule()
+                        .fill(accent.opacity(0.78))
+                        .frame(width: max(6, geo.size.width * CGFloat(min(1, bucket.share))))
+                }
+            }
+            .frame(height: 5)
+        }
+        .padding(12)
+        .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private func internalMovesSection(accountById: [String: LedgerAccount]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("转账与还款（单独列出）", systemImage: "arrow.left.arrow.right")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(PaperPalette.blueInk)
+                Spacer()
+                Text(internalMoves.isEmpty ? "0 笔" : "\(internalMoves.count) 笔 · \(LedgerFormat.money(internalTotalCents))")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            if internalMoves.isEmpty {
+                Text("本月无账户间转账或信用卡还款。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(internalMoves) { entry in
+                    let ver = model.ledger.versions[LedgerChange.entry(entry).entityId]
+                    let source = accountById[entry.accountId]
+                    let target = entry.targetAccountId.flatMap { accountById[$0] }
+                    Button {
+                        model.ledgerEditor = LedgerEntryRoute(
+                            entry: entry,
+                            expectedVersion: ver,
+                            defaultAccountId: entry.accountId,
+                            defaultDate: Day.date(entry.businessDate) ?? Date()
+                        )
+                    } label: {
+                        ReceiptStubCard(
+                            entry: entry,
+                            accountName: source?.name ?? "账户",
+                            targetAccountName: target?.name,
+                            targetCurrency: target?.currency
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(16)
+        .background(PaperPalette.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+}
+
+private struct DestinationDrilldownView: View {
+    let monthPrefix: String
+    let dimension: DestinationDimension
+    let bucketTitle: String
+    @EnvironmentObject private var model: LifeModel
+
+    private var accountById: [String: LedgerAccount] {
+        Dictionary(uniqueKeysWithValues: model.ledger.accounts.map { ($0.id, $0) })
+    }
+
+    private var matchingEntries: [LedgerEntry] {
+        LedgerEngine.spending(model.ledger.entries)
+            .filter { entry in
+                guard entry.businessDate.hasPrefix(monthPrefix) else { return false }
+                switch dimension {
+                case .category:
+                    return (entry.category.isEmpty ? "未分类" : entry.category) == bucketTitle
+                case .merchant:
+                    let key = !entry.merchant.isEmpty
+                        ? entry.merchant
+                        : (entry.category.isEmpty ? "未填商户" : "\(entry.category)（未填商户）")
+                    return key == bucketTitle
+                }
+            }
+            .sorted { ($0.businessDate, $0.id) > ($1.businessDate, $1.id) }
+    }
+
+    private var totalCents: Int64? {
+        var acc: Int64 = 0
+        for e in matchingEntries {
+            guard let next = LedgerFormat.safeAdd(acc, e.baseCents) else { return nil }
+            acc = next
+        }
+        return acc
+    }
+
+    var body: some View {
+        let items = matchingEntries
+        let names = accountById
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("\(monthPrefix) · 共 \(items.count) 笔 · \(LedgerFormat.money(totalCents))")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+
+                if items.isEmpty {
+                    Text("该去向下已无有效支出票根。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 28)
+                } else {
+                    ForEach(items) { entry in
+                        let ver = model.ledger.versions[LedgerChange.entry(entry).entityId]
+                        let source = names[entry.accountId]
+                        let target = entry.targetAccountId.flatMap { names[$0] }
+                        Button {
+                            model.ledgerEditor = LedgerEntryRoute(
+                                entry: entry,
+                                expectedVersion: ver,
+                                defaultAccountId: entry.accountId,
+                                defaultDate: Day.date(entry.businessDate) ?? Date()
+                            )
+                        } label: {
+                            ReceiptStubCard(
+                                entry: entry,
+                                accountName: source?.name ?? "账户",
+                                targetAccountName: target?.name,
+                                targetCurrency: target?.currency
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(maxWidth: 480)
+            .padding(18)
+            .frame(maxWidth: .infinity)
+        }
+        .background(Desk())
+        .navigationTitle(bucketTitle)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct LedgerHonestTrendCanvas: View {
+    let values: [Int64?]
+    let selectedIndex: Int?
+
+    var body: some View {
+        Canvas { ctx, size in
+            let present = values.compactMap { $0 }
+            let maxVal = Double(max(100, present.max() ?? 100))
+            let padX: CGFloat = 8
+            let padY: CGFloat = 12
+            let stride = (size.width - padX * 2) / CGFloat(max(1, values.count - 1))
+            var prev: CGPoint?
+
+            for (idx, val) in values.enumerated() {
+                let x = padX + CGFloat(idx) * stride
+                if selectedIndex == idx {
+                    var guide = Path()
+                    guide.move(to: CGPoint(x: x, y: 0))
+                    guide.addLine(to: CGPoint(x: x, y: size.height))
+                    ctx.stroke(guide, with: .color(PaperPalette.vermilion.opacity(0.35)),
+                               style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                }
+                guard let val else {
+                    prev = nil
+                    let tick = CGRect(x: x - 1, y: size.height - 5, width: 2, height: 3.5)
+                    ctx.fill(Path(tick), with: .color(.secondary.opacity(0.32)))
+                    continue
+                }
+                let norm = CGFloat(Double(val) / maxVal)
+                let pt = CGPoint(x: x, y: size.height - padY - (size.height - padY * 2) * norm)
+                if let prev {
+                    var seg = Path()
+                    seg.move(to: prev)
+                    seg.addLine(to: pt)
+                    ctx.stroke(seg, with: .color(PaperPalette.vermilion), lineWidth: 2.2)
+                }
+                let r: CGFloat = selectedIndex == idx ? 4.8 : 2.8
+                ctx.fill(Path(ellipseIn: CGRect(x: x - r, y: pt.y - r, width: r * 2, height: r * 2)),
+                         with: .color(PaperPalette.vermilion))
+                prev = pt
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}

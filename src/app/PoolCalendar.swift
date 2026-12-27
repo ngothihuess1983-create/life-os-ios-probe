@@ -6,11 +6,31 @@ struct PoolCalendar: View {
     @Environment(\.accessibilityReduceMotion) private var reduce
     @State private var point = CGPoint.zero
     @State private var pulse = 0
-    private let row: CGFloat = 46
+    private let row: CGFloat = 54
     private var calendar: Calendar { Day.calendar() }
     private var first: Date { calendar.dateInterval(of: .month, for: date)?.start ?? date }
     private var leading: Int { (calendar.component(.weekday, from: first) + 5) % 7 }
     private var length: Int { calendar.range(of: .day, in: .month, for: date)?.count ?? 0 }
+
+    private var dailyLedgerSummary: [String: LedgerTotals] {
+        let grouped = Dictionary(grouping: model.ledger.entries.filter { !$0.voided }, by: \.businessDate)
+        var out: [String: LedgerTotals] = [:]
+        for (k, items) in grouped {
+            if let t = try? LedgerEngine.totals(items) { out[k] = t }
+        }
+        return out
+    }
+
+    private func compactYuan(_ cents: Int64) -> String {
+        let yuan = cents / 100
+        if yuan >= 10_000 {
+            return String(format: "%.1fw", Double(yuan) / 10_000.0)
+        }
+        if yuan == 0 && cents > 0 {
+            return String(format: ".%02lld", cents % 100)
+        }
+        return "\(yuan)"
+    }
 
     private func changeMonth(_ n: Int) {
         guard let next = calendar.date(byAdding: .month, value: n, to: first) else { return }
@@ -37,30 +57,53 @@ struct PoolCalendar: View {
             }
     }
 
-    @ViewBuilder private func cell(_ index: Int, width: CGFloat) -> some View {
+    @ViewBuilder private func cell(_ index: Int, width: CGFloat, summary: [String: LedgerTotals]) -> some View {
         let day = Day.offset(index - leading, from: first)
+        let key = Day.key(day)
         let selected = calendar.isDate(day, inSameDayAs: date)
+        let ledgerDay = summary[key]
         if (0..<length).contains(index - leading) {
             Button {
                 let x = (CGFloat(index % 7) + 0.5) * width / 7
                 let y = (CGFloat(index / 7) + 0.5) * row
                 select(index, at: CGPoint(x: x, y: y))
             } label: {
-                Text("\(index - leading + 1)")
-                    .font(.body.weight(selected ? .bold : .regular)).monospacedDigit()
-                    .frame(maxWidth: .infinity).frame(height: row)
-                    .background {
-                        if selected { Circle().fill(Ink.seal).frame(width: 36) }
-                    }
-                    .foregroundStyle(selected ? Color.white : Color.primary)
-                    .overlay(alignment: .bottom) {
-                        if model.journal.byDay[Day.key(day)] != nil {
-                            Circle().fill(Color.primary.opacity(0.52)).frame(width: 3, height: 3)
+                VStack(spacing: 1) {
+                    Text("\(index - leading + 1)")
+                        .font(.subheadline.weight(selected ? .bold : .medium)).monospacedDigit()
+                        .frame(width: 28, height: 26)
+                        .background {
+                            if selected { Circle().fill(Ink.seal) }
                         }
-                    }.contentShape(Rectangle())
+                        .foregroundStyle(selected ? Color.white : Color.primary)
+
+                    if let ledgerDay {
+                        if ledgerDay.expenseCents > 0 {
+                            Text("-\(compactYuan(ledgerDay.expenseCents))")
+                                .font(.system(size: 9, weight: .bold, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(PaperPalette.vermilion)
+                                .lineLimit(1)
+                        }
+                        if ledgerDay.incomeCents > 0 {
+                            Text("+\(compactYuan(ledgerDay.incomeCents))")
+                                .font(.system(size: 9, weight: .bold, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(PaperPalette.sageInk)
+                                .lineLimit(1)
+                        }
+                    } else if model.journal.byDay[key] != nil {
+                        Circle().fill(Color.primary.opacity(0.45)).frame(width: 3, height: 3)
+                            .padding(.top, 3)
+                    } else {
+                        Spacer(minLength: 0)
+                    }
+                }
+                .frame(maxWidth: .infinity).frame(height: row)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain).disabled(day > Date()).opacity(day > Date() ? 0.28 : 1)
-            .accessibilityLabel(Day.key(day)).accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityLabel(key).accessibilityAddTraits(selected ? .isSelected : [])
         } else {
             Color.clear.frame(height: row)
         }
@@ -88,8 +131,9 @@ struct PoolCalendar: View {
             GeometryReader { geo in
                 let touch = point
                 let reduced = reduce
+                let summary = dailyLedgerSummary
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 7), spacing: 0) {
-                    ForEach(0..<42, id: \.self) { index in cell(index, width: geo.size.width) }
+                    ForEach(0..<42, id: \.self) { index in cell(index, width: geo.size.width, summary: summary) }
                 }
                 .background(LinearGradient(colors: [Ink.blue.opacity(0.04), Ink.blue.opacity(0.18)],
                                            startPoint: .topLeading, endPoint: .bottomTrailing))
