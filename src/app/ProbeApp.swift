@@ -248,17 +248,22 @@ struct ProbeRootView: View {
         let sleepEntity = "sleep-\(dayKey)"
         let prevHead = ProbeStore.shared.latestHeadEventId(forEntity: sleepEntity)
         let minutesVal: JSONValue = res.minutes.map { .int(Int64($0)) } ?? .null
-        _ = try? ProbeStore.shared.appendLocalEvent(
-            kind: "sleep.sample",
-            entityId: sleepEntity,
-            parents: prevHead.map { [$0] } ?? [],
-            payload: [
-                "minutes": minutesVal,
-                "samples": .int(Int64(res.sampleCount)),
-                "status": .string(res.detail),
-                "source": .string("healthkit")
-            ]
-        )
+        do {
+            _ = try ProbeStore.shared.appendLocalEvent(
+                kind: "sleep.sample",
+                entityId: sleepEntity,
+                parents: prevHead.map { [$0] } ?? [],
+                payload: [
+                    "minutes": minutesVal,
+                    "samples": .int(Int64(res.sampleCount)),
+                    "status": .string(res.detail),
+                    "source": .string("healthkit")
+                ]
+            )
+        } catch {
+            healthStatus = "落库失败: \(error.localizedDescription)"
+            return SleepProbeResult(wireStatus: "error", detail: "store_error", minutes: nil, sampleCount: res.sampleCount)
+        }
         reloadLocalState()
         refreshSnapshot()
         if triggerSync {

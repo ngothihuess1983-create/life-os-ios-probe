@@ -81,8 +81,6 @@ public final class HubClient: ObservableObject {
     private var reconnectTask: Task<Void, Never>?
     private var reconnectAttempt: Int = 0
     private var isForeground: Bool = false
-    private var isSyncing: Bool = false
-    private var syncQueued: Bool = false
 
     public var onDataChanged: (() -> Void)?
     public var onHealthPullRequested: ((String) async -> Void)?
@@ -131,29 +129,54 @@ public final class HubClient: ObservableObject {
         }
     }
 
+    private var activeSyncTask: Task<Bool, Never>?
+    private var queuedSyncTask: Task<Bool, Never>?
+
     @discardableResult
     public func syncNow() async -> Bool {
-        if isSyncing {
-            syncQueued = true
-            return false
+        if let queued = queuedSyncTask {
+            return await queued.value
         }
-        isSyncing = true
-        defer {
-            isSyncing = false
-            if syncQueued {
-                syncQueued = false
-                Task { _ = await self.syncNow() }
+        if let running = activeSyncTask {
+            let followUp = Task<Bool, Never> { @MainActor [weak self] in
+                _ = await running.value
+                guard let self else { return false }
+                let me = self.queuedSyncTask
+                self.queuedSyncTask = nil
+                self.activeSyncTask = me
+                let result = await self.performSingleSyncCycle()
+                if self.activeSyncTask == me {
+                    self.activeSyncTask = nil
+                }
+                return result
             }
+            queuedSyncTask = followUp
+            return await followUp.value
         }
 
+        let task = Task<Bool, Never> { @MainActor [weak self] in
+            guard let self else { return false }
+            return await self.performSingleSyncCycle()
+        }
+        activeSyncTask = task
+        let result = await task.value
+        if activeSyncTask == task {
+            activeSyncTask = nil
+        }
+        return result
+    }
+
+    private func performSingleSyncCycle() async -> Bool {
         _ = store.drainInboxCommands()
         guard let url = endpointURL("/sync") else {
             lastSyncStatus = "拒绝连接：仅允许家庭内网地址 (RFC1918/回环)"
+            onDataChanged?()
             return false
         }
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanToken.isEmpty else {
             lastSyncStatus = "缺少 Bearer Token"
+            onDataChanged?()
             return false
         }
 
@@ -180,17 +203,20 @@ public final class HubClient: ObservableObject {
                 let (data, resp) = try await session.data(for: req)
                 guard let http = resp as? HTTPURLResponse else {
                     lastSyncStatus = "同步失败: 非 HTTP 响应"
+                    onDataChanged?()
                     return false
                 }
                 if http.statusCode != 200 {
                     let code = (try? JSONDecoder().decode(HubErrorResponse.self, from: data))?.error ?? "http_\(http.statusCode)"
                     lastSyncStatus = "同步拒绝 (\(http.statusCode) \(code))"
+                    onDataChanged?()
                     return false
                 }
 
                 let reply = try JSONDecoder().decode(SyncResponse.self, from: data)
                 guard reply.version == 1 else {
                     lastSyncStatus = "协议版本不匹配 (v\(reply.version))"
+                    onDataChanged?()
                     return false
                 }
                 totalSent += outgoing.count
@@ -209,16 +235,18 @@ public final class HubClient: ObservableObject {
 
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             lastRTTMs = ms
-            onDataChanged?()
             if converged {
                 lastSyncStatus = "同步成功 +\(totalReceived)/↑\(totalSent) (\(ms)ms)"
+                onDataChanged?()
                 return true
             } else {
                 lastSyncStatus = "同步未收敛（超出 64 页上限，+\(totalReceived)/↑\(totalSent)）"
+                onDataChanged?()
                 return false
             }
         } catch {
             lastSyncStatus = "离线/失败: \(error.localizedDescription)"
+            onDataChanged?()
             return false
         }
     }
@@ -393,14 +421,21 @@ public final class HubClient: ObservableObject {
         return url
     }
 
-    /// Strictly restricts plaintext Bearer Token traffic to loopback or RFC1918 home LAN IPv4 addresses.
+    /// Strictly restricts plaintext Bearer Token traffic to loopback or canonical decimal RFC1918 IPv4 addresses.
     public static func isAllowedLANHost(_ host: String) -> Bool {
         let lower = host.lowercased()
         if lower == "127.0.0.1" || lower == "localhost" { return true }
         let parts = lower.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 4 else { return false }
-        let octets = parts.compactMap { Int($0) }
-        guard octets.count == 4, octets.allSatisfy({ $0 >= 0 && $0 <= 255 }) else { return false }
+        var octets: [Int] = []
+        octets.reserveCapacity(4)
+        for part in parts {
+            guard !part.isEmpty, part.count <= 3 else { return false }
+            guard part.allSatisfy({ $0 >= "0" && $0 <= "9" }) else { return false }
+            if part.count > 1 && part.hasPrefix("0") { return false }
+            guard let val = Int(part), val >= 0, val <= 255 else { return false }
+            octets.append(val)
+        }
         let (a, b) = (octets[0], octets[1])
         return a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168)
     }
